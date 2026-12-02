@@ -7,13 +7,26 @@ from bs4 import BeautifulSoup
 # Permite importar o pacote core ao rodar o script a partir da raiz do projeto
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.browser import new_chrome
+from core.leagues import sofascore_leagues_config
+from core.scrape_options import (
+    ScrapeOptions,
+    keep_player,
+    load_json,
+    parse_scrape_options,
+    save_json,
+    scope_satisfies,
+)
 
 DATA_DIR = "data/sofascore"
 TEAMS_FILE = os.path.join(DATA_DIR, "sofascore_teams.json")
 PLAYERS_FILE = os.path.join(DATA_DIR, "sofascore_players.json")
+# team_id -> escopo de nacionalidade com que o elenco foi coletado ('BR' ou 'all')
+SCOPES_FILE = os.path.join(DATA_DIR, "sofascore_players_scope.json")
 
 
-def scrape_squads():
+def scrape_squads(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+
     if not os.path.exists(TEAMS_FILE):
         print(f"[!] Arquivo de times não encontrado em {TEAMS_FILE}. Rode o team_spider.py primeiro.")
         return
@@ -21,22 +34,32 @@ def scrape_squads():
     with open(TEAMS_FILE, "r", encoding="utf-8") as f:
         leagues_data = json.load(f)
 
-    all_players = {}
-    if os.path.exists(PLAYERS_FILE):
-        try:
-            with open(PLAYERS_FILE, "r", encoding="utf-8") as f:
-                all_players = json.load(f)
-            print(f"[*] Retomando checkpoint existente com {len(all_players)} clubes já processados.")
-        except Exception:
-            all_players = {}
+    selected_names = set(sofascore_leagues_config(options.leagues).keys())
+
+    all_players = load_json(PLAYERS_FILE, {})
+    if not isinstance(all_players, dict):
+        all_players = {}
+    scopes = load_json(SCOPES_FILE, {})
+    if all_players:
+        print(f"[*] Retomando checkpoint existente com {len(all_players)} clubes já processados.")
+
+    if options.refresh:
+        dropped = 0
+        for league_name in selected_names:
+            for team in leagues_data.get(league_name) or []:
+                if str(team["id"]) in all_players:
+                    all_players.pop(str(team["id"]), None)
+                    scopes.pop(str(team["id"]), None)
+                    dropped += 1
+        print(f"[*] --refresh: {dropped} clubes das ligas selecionadas serão recoletados.")
 
     total_players_found = sum(len(v) for v in all_players.values())
 
-    print("[*] Iniciando a Extração Global de Brasileiros via __NEXT_DATA__...")
+    print(f"[*] Iniciando a extração de elencos via __NEXT_DATA__. {options.describe()}")
     driver = new_chrome()
 
     for league_name, teams in leagues_data.items():
-        if not teams:
+        if league_name not in selected_names or not teams:
             continue
 
         print(f"\n--- Processando Liga: {league_name} ({len(teams)} times) ---")
@@ -45,8 +68,8 @@ def scrape_squads():
             team_id = str(team["id"])
             team_name = team["name"]
 
-            if team_id in all_players:
-                print(f"    [>] {team_name} (ID: {team_id}): Já coletado ({len(all_players[team_id])} BRs).")
+            if team_id in all_players and scope_satisfies(scopes.get(team_id), options.nationality):
+                print(f"    [>] {team_name} (ID: {team_id}): Já coletado ({len(all_players[team_id])} atletas).")
                 continue
 
             url = f"https://www.sofascore.com/pt/football/team/team/{team_id}"
@@ -70,26 +93,28 @@ def scrape_squads():
                         name = player_info.get('name')
                         pos = player_info.get('position')
 
-                        # Extrai a sigla do país (ex: 'BR', 'AR', 'ES')
+                        # Sigla do país (ex.: 'BR', 'AR', 'ES')
                         country_obj = player_info.get('country') or {}
                         country = country_obj.get('alpha2')
 
-                        # O FILTRO DE OURO: Salva apenas se for do Brasil
-                        if p_id and name and country == 'BR':
+                        # Filtro de nacionalidade: 'BR' (padrão) só salva brasileiros; 'all' salva todos
+                        if p_id and name and keep_player(country, options):
                             team_roster.append({
                                 "id": p_id,
                                 "name": name,
                                 "position": pos,
                                 "team": team_name,
                                 "league": league_name,
-                                "nationality": country_obj.get("name") or "Brazil",
+                                "nationality": country_obj.get("name") or ("Brazil" if country == 'BR' else None),
+                                "nationality_code": country,
                                 "preferredFoot": player_info.get("preferredFoot"),
                                 "height": player_info.get("height"),
                             })
 
                     all_players[team_id] = team_roster
+                    scopes[team_id] = options.nationality
                     total_players_found += len(team_roster)
-                    print(f"    [+] {team_name} (ID: {team_id}): {len(team_roster)} BRs mapeados.")
+                    print(f"    [+] {team_name} (ID: {team_id}): {len(team_roster)} atletas mapeados.")
 
                 else:
                     print(f"    [!] {team_name}: Tag __NEXT_DATA__ não encontrada.")
@@ -98,15 +123,15 @@ def scrape_squads():
                 print(f"    [!] {team_name}: Falha ao processar página. Erro: {e}")
 
         # Salva checkpoint ao fim de cada liga
-        with open(PLAYERS_FILE, "w", encoding="utf-8") as f:
-            json.dump(all_players, f, ensure_ascii=False, indent=4)
+        save_json(PLAYERS_FILE, all_players)
+        save_json(SCOPES_FILE, scopes)
 
     driver.quit()
 
-    with open(PLAYERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(all_players, f, ensure_ascii=False, indent=4)
+    save_json(PLAYERS_FILE, all_players)
+    save_json(SCOPES_FILE, scopes)
 
-    print(f"\n[+] Extração Finalizada! {total_players_found} jogadores BRASILEIROS salvos em: {PLAYERS_FILE}")
+    print(f"\n[+] Extração Finalizada! {total_players_found} atletas salvos em: {PLAYERS_FILE}")
 
 
 if __name__ == "__main__":

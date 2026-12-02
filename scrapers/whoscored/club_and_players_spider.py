@@ -40,6 +40,10 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from seleniumbase import Driver
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.nationalities import normalize_nationality
+from core.scrape_options import ScrapeOptions, load_json, parse_scrape_options, scope_satisfies
+
 BASE_URL = "https://br.whoscored.com"
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(CURRENT_DIR, "data")
@@ -105,8 +109,23 @@ def parse_characteristics(soup: BeautifulSoup):
     return strengths, weaknesses, style
 
 
-def parse_brazilian_players(soup: BeautifulSoup, team_info: dict):
-    """Extrai apenas jogadores brasileiros da tabela de elenco do clube."""
+_FLAG_RE = re.compile(r"flg-([a-z0-9\-]+)")
+
+
+def flag_code(flag_classes):
+    """'flg-br' -> 'BR' (código da bandeira do WhoScored); None se não houver."""
+    for c in flag_classes or []:
+        m = _FLAG_RE.search(c)
+        if m:
+            return m.group(1).upper()
+    return None
+
+
+def parse_players(soup: BeautifulSoup, team_info: dict, nationality: str = "BR"):
+    """Extrai jogadores da tabela de elenco do clube.
+
+    Modo 'BR' (padrão): somente bandeira brasileira (`flg-br`). Modo 'all': todo o elenco.
+    """
     players = []
     seen_player_ids = set()
 
@@ -116,9 +135,8 @@ def parse_brazilian_players(soup: BeautifulSoup, team_info: dict):
             continue
 
         flag = link.select_one(".country, .ui-icon")
-        flag_cls = flag.get("class", []) if flag else []
-        is_br = any("flg-br" in c for c in flag_cls)
-        if not is_br:
+        code = flag_code(flag.get("class", []) if flag else [])
+        if nationality == "BR" and code != "BR":
             continue
 
         href = link.get("href")
@@ -158,6 +176,8 @@ def parse_brazilian_players(soup: BeautifulSoup, team_info: dict):
             "player_url": full_url,
             "age": age,
             "position": pos,
+            "nationality_code": code,
+            "nationality": normalize_nationality(code) if code else None,
             "whoscored_team_id": team_info.get("whoscored_team_id"),
             "team_name": team_info.get("team_name"),
             "league_code": team_info.get("league_code"),
@@ -167,30 +187,59 @@ def parse_brazilian_players(soup: BeautifulSoup, team_info: dict):
     return players
 
 
-def save_checkpoint(processed_team_ids: set, teams_data: list, players_data: list):
+# Alias de compatibilidade (nome histórico)
+parse_brazilian_players = parse_players
+
+
+def save_checkpoint(processed_team_ids: set, teams_data: list, players_data: list, team_scopes: dict = None):
     """Salva checkpoint em disco."""
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(CHECKPOINT_FILE, "w", encoding="utf-8") as f:
         json.dump({
             "processed_team_ids": list(processed_team_ids),
+            "team_scopes": {str(k): v for k, v in (team_scopes or {}).items()},
             "teams": teams_data,
             "players": players_data,
         }, f, ensure_ascii=False, indent=2)
 
 
 def export_data(teams_data: list, players_data: list):
-    """Exporta os dados finais em JSON e CSV, atualizando os arquivos principais."""
+    """Exporta os dados finais em JSON e CSV, preservando clubes de outras ligas em teams_to_scrape."""
     os.makedirs(DATA_DIR, exist_ok=True)
 
-    # 1. Teams JSON (teams_with_characteristics.json & teams_to_scrape.json)
+    # 1. Teams JSON (teams_with_characteristics.json)
     with open(TEAMS_JSON_OUT, "w", encoding="utf-8") as f:
         json.dump(teams_data, f, ensure_ascii=False, indent=2)
 
+    # Mescla por whoscored_team_id para nunca apagar outras ligas em teams_to_scrape.json/.csv
+    updated_by_id = {
+        t.get("whoscored_team_id"): t for t in teams_data if t.get("whoscored_team_id") is not None
+    }
+    existing_all_teams = load_json(TEAMS_TO_SCRAPE_JSON, [])
+    if not isinstance(existing_all_teams, list):
+        existing_all_teams = []
+    merged_all_teams = []
+    seen_team_ids = set()
+    for t in existing_all_teams:
+        tid = t.get("whoscored_team_id")
+        if tid in updated_by_id:
+            merged_all_teams.append(updated_by_id[tid])
+            seen_team_ids.add(tid)
+        else:
+            merged_all_teams.append(t)
+            if tid is not None:
+                seen_team_ids.add(tid)
+    for t in teams_data:
+        tid = t.get("whoscored_team_id")
+        if tid not in seen_team_ids:
+            merged_all_teams.append(t)
+            if tid is not None:
+                seen_team_ids.add(tid)
+
     with open(TEAMS_TO_SCRAPE_JSON, "w", encoding="utf-8") as f:
-        json.dump(teams_data, f, ensure_ascii=False, indent=2)
+        json.dump(merged_all_teams, f, ensure_ascii=False, indent=2)
 
     # 2. Teams CSV (teams_with_characteristics.csv & teams_to_scrape.csv)
-    # Apenas os campos permitidos: whoscored_team_id, league_code, league_name, team_name, team_url, strengths, weaknesses, style
     fieldnames_teams = [
         "whoscored_team_id",
         "league_code",
@@ -202,51 +251,55 @@ def export_data(teams_data: list, players_data: list):
         "style",
     ]
 
-    for path in [TEAMS_CSV_OUT, TEAMS_TO_SCRAPE_CSV]:
+    for path, source_rows in ((TEAMS_CSV_OUT, teams_data), (TEAMS_TO_SCRAPE_CSV, merged_all_teams)):
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames_teams)
+            writer = csv.DictWriter(f, fieldnames=fieldnames_teams, extrasaction="ignore")
             writer.writeheader()
-            for t in teams_data:
+            for t in source_rows:
                 row = {
                     "whoscored_team_id": t.get("whoscored_team_id"),
                     "league_code": t.get("league_code"),
                     "league_name": t.get("league_name"),
                     "team_name": t.get("team_name"),
                     "team_url": t.get("team_url"),
-                    "strengths": json.dumps(t.get("strengths", []), ensure_ascii=False),
-                    "weaknesses": json.dumps(t.get("weaknesses", []), ensure_ascii=False),
-                    "style": json.dumps(t.get("style", []), ensure_ascii=False),
+                    "strengths": json.dumps(t.get("strengths", []), ensure_ascii=False) if "strengths" in t else "",
+                    "weaknesses": json.dumps(t.get("weaknesses", []), ensure_ascii=False) if "weaknesses" in t else "",
+                    "style": json.dumps(t.get("style", []), ensure_ascii=False) if "style" in t else "",
                 }
                 writer.writerow(row)
 
-    # 3. Brazilian Players JSON
+    # 3. Players JSON
     with open(PLAYERS_JSON_OUT, "w", encoding="utf-8") as f:
         json.dump(players_data, f, ensure_ascii=False, indent=2)
 
-    # 4. Brazilian Players CSV
+    # 4. Players CSV
     fieldnames_players = [
         "whoscored_player_id",
         "name",
         "player_url",
         "age",
         "position",
+        "nationality_code",
+        "nationality",
         "whoscored_team_id",
         "team_name",
         "league_code",
         "league_name",
     ]
     with open(PLAYERS_CSV_OUT, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames_players)
+        writer = csv.DictWriter(f, fieldnames=fieldnames_players, extrasaction="ignore")
         writer.writeheader()
         for p in players_data:
             writer.writerow(p)
 
     print(f"\n[OK] Arquivos salvos com sucesso!")
     print(f"     Clubes: {len(teams_data)} salvos em {TEAMS_CSV_OUT}")
-    print(f"     Jogadores Brasileiros: {len(players_data)} salvos em {PLAYERS_CSV_OUT}")
+    print(f"     Jogadores: {len(players_data)} salvos em {PLAYERS_CSV_OUT}")
 
 
-def main():
+def main(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+
     if not os.path.exists(INPUT_TEAMS_JSON):
         print(f"[!] Erro: Arquivo de clubes {INPUT_TEAMS_JSON} não encontrado!")
         sys.exit(1)
@@ -254,10 +307,13 @@ def main():
     with open(INPUT_TEAMS_JSON, "r", encoding="utf-8") as f:
         all_teams = json.load(f)
 
-    print(f"[*] Total de {len(all_teams)} clubes carregados da primeira etapa.")
+    # Apenas clubes das ligas selecionadas (--league)
+    all_teams = [t for t in all_teams if t.get("league_code") in options.leagues]
+    print(f"[*] Total de {len(all_teams)} clubes carregados da primeira etapa. {options.describe()}")
 
     # Carrega checkpoint se existir
     processed_ids = set()
+    team_scopes = {}
     teams_results = []
     players_results = []
 
@@ -266,11 +322,21 @@ def main():
             with open(CHECKPOINT_FILE, "r", encoding="utf-8") as f:
                 chk = json.load(f)
                 processed_ids = set(chk.get("processed_team_ids", []))
+                team_scopes = {str(k): v for k, v in chk.get("team_scopes", {}).items()}
                 teams_results = chk.get("teams", [])
                 players_results = chk.get("players", [])
                 print(f"[i] Checkpoint recuperado: {len(processed_ids)} clubes já processados.")
         except Exception as e:
             print(f"[!] Erro ao carregar checkpoint: {e}")
+
+    if options.refresh:
+        refresh_ids = {t.get("whoscored_team_id") for t in all_teams}
+        processed_ids -= refresh_ids
+        for tid in refresh_ids:
+            team_scopes.pop(str(tid), None)
+        teams_results = [t for t in teams_results if t.get("whoscored_team_id") not in refresh_ids]
+        players_results = [p for p in players_results if p.get("whoscored_team_id") not in refresh_ids]
+        print(f"[*] --refresh: {len(refresh_ids)} clubes das ligas selecionadas serão recoletados.")
 
     # Inicializa Driver SeleniumBase UC
     driver = Driver(uc=True, headless=True)
@@ -280,7 +346,7 @@ def main():
     try:
         for idx, team in enumerate(all_teams, 1):
             t_id = team.get("whoscored_team_id")
-            if t_id in processed_ids:
+            if t_id in processed_ids and scope_satisfies(team_scopes.get(str(t_id)), options.nationality):
                 continue
 
             t_name = team.get("team_name")
@@ -296,8 +362,8 @@ def main():
                 # Extrai características
                 strengths, weaknesses, style = parse_characteristics(soup)
 
-                # Extrai jogadores brasileiros
-                br_players = parse_brazilian_players(soup, team)
+                # Extrai jogadores (BR ou todas as nacionalidades)
+                squad_players = parse_players(soup, team, options.nationality)
 
                 # Monta registro do clube mantendo apenas os campos desejados
                 cleaned_team = {
@@ -311,12 +377,16 @@ def main():
                     "style": style,
                 }
 
+                # Recoleta / upgrade de escopo (BR -> all): substitui registro anterior do clube sem duplicar
+                teams_results = [t for t in teams_results if t.get("whoscored_team_id") != t_id]
+                players_results = [p for p in players_results if p.get("whoscored_team_id") != t_id]
                 teams_results.append(cleaned_team)
-                players_results.extend(br_players)
+                players_results.extend(squad_players)
                 processed_ids.add(t_id)
-                count += 1
+                team_scopes[str(t_id)] = options.nationality
+                count = len(processed_ids)
 
-                print(f"    -> Fortes: {len(strengths)} | Fracos: {len(weaknesses)} | Estilos: {len(style)} | Brazucas: {len(br_players)}")
+                print(f"    -> Fortes: {len(strengths)} | Fracos: {len(weaknesses)} | Estilos: {len(style)} | Atletas: {len(squad_players)}")
 
             except Exception as ex:
                 print(f"    [!] Erro ao processar clube {t_name}: {ex}. Reiniciando driver...")
@@ -336,11 +406,11 @@ def main():
 
             # Salva checkpoint a cada 5 clubes ou no final
             if count % 5 == 0:
-                save_checkpoint(processed_ids, teams_results, players_results)
+                save_checkpoint(processed_ids, teams_results, players_results, team_scopes)
                 export_data(teams_results, players_results)
 
         # Salva final
-        save_checkpoint(processed_ids, teams_results, players_results)
+        save_checkpoint(processed_ids, teams_results, players_results, team_scopes)
         export_data(teams_results, players_results)
         print("\n[V] Coleta do WhoScored concluída com sucesso!")
 

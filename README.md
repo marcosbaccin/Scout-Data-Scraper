@@ -247,45 +247,63 @@ Exibe o volume de dados coletados e contagem de registros em cada tabela do SQLi
 python main.py status
 ```
 
-### 2. Higienização e Reset Geral (Do Zero)
-Para realizar uma nova coleta limpa descartando dados legados e recriando o schema do banco:
+### 2. Backups Automáticos, Ligas e Padronização de Temporadas
+Antes de qualquer operação destrutiva ou carga (`reset`, `load`, `match`, `run-all` e `normalize-seasons`), o orquestrador cria automaticamente um backup consistente via `sqlite3.backup()` em `backups/` (com retenção dos 15 mais recentes):
 ```powershell
-python main.py reset --force
+python main.py backup --tag antes-da-atualizacao   # cria backup manual
+python main.py backups                             # lista backups em backups/
+python main.py restore scout_20261202_...db        # restaura backup (fazendo backup prévio)
+
+python main.py leagues                             # lista os códigos canônicos das 11 ligas
+python main.py normalize-seasons --dry-run         # audita formatos de temporada no scout.db
 ```
 
-### 3. Coleta de Dados (Web Scraping)
-Coleta isolada de uma fonte específica ou de todas as 4 fontes sequencialmente:
+### 3. Higienização e Reset Geral (Do Zero)
+Para realizar uma nova coleta limpa descartando dados legados e recriando o schema do banco (use `--scrapers-only` para manter `scout.db` intacto):
 ```powershell
-# Coleta individual
-python main.py scrape sofascore
-python main.py scrape fbref
-python main.py scrape transfermarkt
-python main.py scrape whoscored
+python main.py reset --force
+python main.py reset --scrapers-only --force
+```
 
-# Coleta global (todas as 4 fontes)
+### 4. Coleta de Dados Particionada por Liga e Nacionalidade
+Os comandos `scrape` e `run-all` aceitam:
+- `--league <COD[,COD...]>`: coleta uma ou mais ligas (`ING`, `ESP`, `ITA`, `ALE`, `FRA`, `BRA`, `ARA`, `HOL`, `POR`, `EUA`, `MEX` ou `all`), mesclando os dados sem apagar ligas já coletadas.
+- `--nationality BR|all`: `BR` (padrão, somente brasileiros) ou `all` (todas as nacionalidades).
+- `--refresh`: descarta apenas os checkpoints das ligas selecionadas para recoletá-las na atualização mensal sem resetar o banco.
+
+```powershell
+# Coleta individual (ex.: apenas Premier League hoje, LaLiga amanhã)
+python main.py scrape all --league ING --nationality all --refresh
+python main.py scrape sofascore --league ESP,ITA --nationality BR
+
+# Coleta global padrão (todas as 11 ligas, somente brasileiros)
 python main.py scrape all
 ```
 
-### 4. Carga no Banco de Dados (ETL)
-Processa os dumps brutos e persiste nas tabelas fato/dimensão:
+### 5. Carga no Banco de Dados (ETL)
+Processa os dumps brutos e persiste (via upsert idempotente) nas tabelas fato/dimensão:
 ```powershell
 python main.py load all
 # ou individualmente: python main.py load sofascore / fbref / transfermarkt / whoscored
 ```
 
-### 5. Resolução e Cruzamento de Identidades
+### 6. Resolução e Cruzamento de Identidades
 Executa o algoritmo determinístico de matching para unificar os 4 IDs em `player_mapping`:
 ```powershell
 python main.py match
 ```
 
-### 6. Execução End-to-End Automática
-Executa o fluxo completo (Reset opcional ➔ Scrape 4 fontes ➔ Carga ETL ➔ Matching ➔ Status final):
+### 7. Execução End-to-End Automática
+Executa o fluxo completo (`Backup ➔ Scrape ➔ Carga ETL ➔ Matching ➔ Status final`):
 ```powershell
+# Atualização mensal incremental de uma liga (sem --reset para preservar as demais ligas):
+python main.py run-all --league ING --nationality all --refresh
+
+# Coleta limpa do zero (todas as ligas):
 python main.py run-all --reset --force
 ```
 
-### 7. Inicialização da API RESTful e Dashboard Web
+### 8. Inicialização da API RESTful e Dashboard Web
 Inicia o servidor FastAPI e o Dashboard interativo de scouting:
 ```powershell
 # Iniciar servidor e abrir automaticamente o Dashboard no navegador:
@@ -310,12 +328,14 @@ python main.py api --port 8000
 - `GET /analytics/compare`: Comparativo analítico lado a lado de múltiplos atletas.
 - `GET|POST /explorer/*`: Explorador configurável (`schema`, `players`, `bounds`, `search`, `sheet`, `export`), com faixas mín–máx por estatística em modo total, por 90' ou percentil.
 
-### 8. Testes Automatizados
+### 9. Testes Automatizados
 ```powershell
-python tests/test_explorer_e2e.py      # API e catálogo (141 estatísticas, sem ratings)
-python tests/test_security.py          # Autenticação, rate limit, CORS e força bruta
-python tests/test_browser_ui.py        # Dashboard completo no Chromium headless (requer playwright)
-python tests/test_production_mode.py   # App real em APP_ENV=production, inclusive o dashboard com login
+python tests/test_pipeline_foundation.py # Backups automáticos, padronização de temporadas e ligas
+python tests/test_stage2_scrape_options.py # Parâmetros --league, --nationality, --refresh e parsers
+python tests/test_explorer_e2e.py        # API e catálogo (141 estatísticas, sem ratings)
+python tests/test_security.py            # Autenticação, rate limit, CORS e força bruta
+python tests/test_browser_ui.py          # Dashboard completo no Chromium headless (requer playwright)
+python tests/test_production_mode.py     # App real em APP_ENV=production, inclusive o dashboard com login
 ```
 
 ---

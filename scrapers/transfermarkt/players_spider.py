@@ -27,6 +27,8 @@ from bs4 import BeautifulSoup
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.browser import new_chrome
+from core.nationalities import is_brazil
+from core.scrape_options import ScrapeOptions, parse_scrape_options, scope_satisfies
 
 BASE_URL = "https://www.transfermarkt.com.br"
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -158,8 +160,8 @@ def parse_birth_age(text):
     return birth_date, age
 
 
-def extract_brazilians_from_club(fetcher, club_info):
-    """Extrai apenas jogadores com nacionalidade primária brasileira do elenco. Retorna (lista, sucesso_bool)."""
+def extract_players_from_club(fetcher, club_info, nationality="BR"):
+    """Extrai jogadores do elenco. Modo 'BR' (padrão): só primária brasileira. Modo 'all': todos. Retorna (lista, sucesso_bool)."""
     club_name = club_info["club_name"]
     club_url = club_info["club_url"]
     league_code = club_info.get("league_code", "")
@@ -203,8 +205,11 @@ def extract_brazilians_from_club(fetcher, club_info):
         flags_img = row.find_all("img", class_="flaggenrahmen")
         flags = [img.get("title") or img.get("alt") for img in flags_img if (img.get("title") or img.get("alt"))]
 
-        # REGRA CRUCIAL: Apenas brasileiros onde a bandeira PRINCIPAL (primeira / no topo) é Brasil
-        if not flags or flags[0].strip().lower() != "brasil":
+        # REGRA DE NACIONALIDADE: em modo 'BR' (padrão) mantém apenas quem tem Brasil como bandeira PRINCIPAL
+        # (primeira / no topo); dupla nacionalidade com outra bandeira no topo é descartada. Em modo 'all' mantém todos.
+        if not flags:
+            continue
+        if nationality == "BR" and not is_brazil(flags[0]):
             continue
 
         primary_nat = flags[0].strip()
@@ -247,7 +252,12 @@ def extract_brazilians_from_club(fetcher, club_info):
     return brazilians, True
 
 
-def scrape_all_players(limit=None):
+# Alias de compatibilidade (nome histórico)
+extract_brazilians_from_club = extract_players_from_club
+
+
+def scrape_all_players(limit=None, options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
     if not os.path.exists(TEAMS_CSV):
         print(f"[!] Erro: Arquivo {TEAMS_CSV} não encontrado. Execute teams_spider.py primeiro.")
         return
@@ -257,28 +267,52 @@ def scrape_all_players(limit=None):
     with open(TEAMS_CSV, "r", encoding="utf-8-sig") as f:
         teams = list(csv.DictReader(f))
 
+    # Apenas clubes das ligas selecionadas (--league)
+    teams = [t for t in teams if t.get("league_code") in options.leagues]
     if limit:
         teams = teams[:limit]
 
     total_teams = len(teams)
     print("=" * 85)
-    print(f" INICIANDO EXTRAÇÃO DE JOGADORES BRASILEIROS EM {total_teams} CLUBES NO TRANSFERMARKT")
+    print(f" INICIANDO EXTRAÇÃO DE JOGADORES EM {total_teams} CLUBES NO TRANSFERMARKT")
+    print(f" {options.describe()}")
     print("=" * 85)
 
     # Carrega checkpoint anterior se existir
     scraped_club_urls = set()
+    club_scopes = {}
     all_players_by_id = {}
     if os.path.exists(CHECKPOINT_JSON):
         try:
             with open(CHECKPOINT_JSON, "r", encoding="utf-8") as f:
                 ckpt = json.load(f)
                 scraped_club_urls = set(ckpt.get("scraped_clubs", []))
+                club_scopes = dict(ckpt.get("club_scopes", {}))
                 for p in ckpt.get("players", []):
                     if p.get("transfermarkt_id"):
                         all_players_by_id[p["transfermarkt_id"]] = p
             print(f"[*] Checkpoint restaurado: {len(scraped_club_urls)} clubes e {len(all_players_by_id)} jogadores já processados.")
         except Exception as e:
             print(f"[!] Erro ao ler checkpoint: {e}")
+
+    if options.refresh:
+        refresh_urls = {t["club_url"] for t in teams}
+        scraped_club_urls -= refresh_urls
+        for u in refresh_urls:
+            club_scopes.pop(u, None)
+        all_players_by_id = {
+            pid: p for pid, p in all_players_by_id.items()
+            if p.get("league_code") not in options.leagues
+        }
+        print(f"[*] --refresh: {len(refresh_urls)} clubes das ligas selecionadas serão recoletados.")
+
+    def save_checkpoint():
+        with open(CHECKPOINT_JSON, "w", encoding="utf-8") as f:
+            json.dump({
+                "scraped_clubs": list(scraped_club_urls),
+                "club_scopes": club_scopes,
+                "players": list(all_players_by_id.values()),
+            }, f, ensure_ascii=False, indent=2)
 
     fetcher = TransfermarktFetcher()
     failed_clubs = []
@@ -289,11 +323,11 @@ def scrape_all_players(limit=None):
             c_name = club["club_name"]
             c_lg = club["league_code"]
 
-            if c_url in scraped_club_urls:
+            if c_url in scraped_club_urls and scope_satisfies(club_scopes.get(c_url), options.nationality):
                 continue
 
             print(f"[{idx:03d}/{total_teams:03d}] [{c_lg}] {c_name}...", end=" ", flush=True)
-            players, ok = extract_brazilians_from_club(fetcher, club)
+            players, ok = extract_players_from_club(fetcher, club, options.nationality)
             if not ok:
                 failed_clubs.append(c_name)
                 if fetcher.waf_blocked:
@@ -306,26 +340,19 @@ def scrape_all_players(limit=None):
                     all_players_by_id[p_id] = p
 
             scraped_club_urls.add(c_url)
-            print(f"{len(players)} brasileiros encontrados.")
+            club_scopes[c_url] = options.nationality
+            print(f"{len(players)} atletas encontrados.")
 
             # Checkpoint incremental a cada 10 clubes válidos
             if len(scraped_club_urls) % 10 == 0:
-                with open(CHECKPOINT_JSON, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "scraped_clubs": list(scraped_club_urls),
-                        "players": list(all_players_by_id.values()),
-                    }, f, ensure_ascii=False, indent=2)
+                save_checkpoint()
 
             time.sleep(2.2)
     finally:
         fetcher.close()
 
     # Salva checkpoint atualizado
-    with open(CHECKPOINT_JSON, "w", encoding="utf-8") as f:
-        json.dump({
-            "scraped_clubs": list(scraped_club_urls),
-            "players": list(all_players_by_id.values()),
-        }, f, ensure_ascii=False, indent=2)
+    save_checkpoint()
 
     player_list = list(all_players_by_id.values())
 
@@ -348,7 +375,7 @@ def scrape_all_players(limit=None):
     print(f"    -> Clubes processados com sucesso: {len(scraped_club_urls)}/{total_teams}")
     if failed_clubs:
         print(f"    -> Clubes pendentes ({len(failed_clubs)}): {', '.join(failed_clubs[:10])}")
-    print(f"    -> Total de jogadores brasileiros extraídos: {len(player_list)}")
+    print(f"    -> Total de jogadores extraídos (acumulado de todas as ligas): {len(player_list)}")
     print(f"    -> Arquivo JSON salvo em: {FINAL_JSON}")
     print(f"    -> Arquivo CSV salvo em: {FINAL_CSV}")
     print("=" * 85)

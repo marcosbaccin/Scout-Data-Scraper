@@ -34,6 +34,12 @@ if hasattr(sys.stderr, 'reconfigure'):
 
 from core.backup import BACKUP_DIR, backup_database, list_backups, restore_database
 from core.leagues import ALL_LEAGUE_CODES, LEAGUES
+from core.scrape_options import (
+    ScrapeOptions,
+    add_scrape_arguments,
+    build_cli_args,
+    options_from_namespace,
+)
 from core.reset import (
     get_pipeline_status,
     reset_all_collected_data,
@@ -253,61 +259,75 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # SCRAPING POR FONTE
     # -------------------------------------------------------------------------
-    def scrape_sofascore(self) -> bool:
+    def scrape_sofascore(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: SOFASCORE (FONTE PRIMÁRIA) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/sofascore/team_spider.py", "SofaScore: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/sofascore/player_spider.py", "SofaScore: Extração de Jogadores Brasileiros nos Clubes"),
+            ("scrapers/sofascore/team_spider.py", "SofaScore: Mapeamento de Clubes"),
+            ("scrapers/sofascore/player_spider.py", "SofaScore: Extração de Elencos nos Clubes"),
             ("scrapers/sofascore/stats_spider.py", "SofaScore: Extração de Estatísticas e Características"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_fbref(self) -> bool:
+    def scrape_fbref(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: FBREF (MÉTRICAS EXCLUSIVAS) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
             ("scrapers/fbref/league_spider.py", "FBref: Mapeamento de Ligas e Clubes"),
-            ("scrapers/fbref/player_spider.py", "FBref: Extração de Jogadores Brasileiros e Tabelas Exclusivas"),
+            ("scrapers/fbref/player_spider.py", "FBref: Extração de Jogadores e Tabelas Exclusivas"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_transfermarkt(self) -> bool:
-        print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: TRANSFERMARKT (VALOR DE MERCADO & DUPLA NACIONALIDADE) ==={Style.RESET}")
+    def scrape_transfermarkt(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
+        print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: TRANSFERMARKT (VALOR DE MERCADO & NACIONALIDADE) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/transfermarkt/teams_spider.py", "Transfermarkt: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/transfermarkt/players_spider.py", "Transfermarkt: Extração de Brasileiros (Filtro 1ª Bandeira) & Valuation"),
+            ("scrapers/transfermarkt/teams_spider.py", "Transfermarkt: Mapeamento de Clubes"),
+            ("scrapers/transfermarkt/players_spider.py", "Transfermarkt: Extração de Elencos & Valuation"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_whoscored(self) -> bool:
+    def scrape_whoscored(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: WHOSCORED (ESTILOS & CARACTERÍSTICAS TÁTICAS) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/whoscored/teams_spider.py", "WhoScored: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/whoscored/club_and_players_spider.py", "WhoScored: Características dos Clubes & Identificação de Brasileiros"),
+            ("scrapers/whoscored/teams_spider.py", "WhoScored: Mapeamento de Clubes"),
+            ("scrapers/whoscored/club_and_players_spider.py", "WhoScored: Características dos Clubes & Elencos"),
             ("scrapers/whoscored/player_details_spider.py", "WhoScored: Perfis Detalhados, Características & Histórico Opção 2"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_all(self) -> bool:
+    def scrape_all(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
         print_banner()
         print(f"{Style.BOLD}Iniciando Scraping Global das 4 Fontes de Dados...{Style.RESET}")
+        print(f"{Style.CYAN}  {opts.describe()}{Style.RESET}")
         start = time.time()
         ok = (
-            self.scrape_sofascore() and
-            self.scrape_fbref() and
-            self.scrape_transfermarkt() and
-            self.scrape_whoscored()
+            self.scrape_sofascore(options=opts) and
+            self.scrape_fbref(options=opts) and
+            self.scrape_transfermarkt(options=opts) and
+            self.scrape_whoscored(options=opts)
         )
         elapsed = time.time() - start
         if ok:
@@ -356,9 +376,29 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # PIPELINE END-TO-END (RUN ALL)
     # -------------------------------------------------------------------------
-    def run_all(self, reset_first: bool = False, force: bool = False, skip_backup: bool = False) -> bool:
+    def run_all(
+        self,
+        reset_first: bool = False,
+        force: bool = False,
+        skip_backup: bool = False,
+        options: Optional[ScrapeOptions] = None,
+    ) -> bool:
+        opts = options or ScrapeOptions()
         print_banner()
-        print(f"{Style.BOLD}🚀 EXECUTANDO PIPELINE END-TO-END COMPLETO{Style.RESET}\n")
+        print(f"{Style.BOLD}🚀 EXECUTANDO PIPELINE END-TO-END COMPLETO{Style.RESET}")
+        print(f"{Style.CYAN}   {opts.describe()}{Style.RESET}\n")
+
+        if reset_first and not opts.all_leagues:
+            print(
+                f"{Style.WARNING}[!] ATENÇÃO: `--reset` apaga TODAS as ligas e o scout.db inteiro.\n"
+                f"    Para atualizar apenas {', '.join(opts.leagues)} sem perder as outras ligas,\n"
+                f"    use `--refresh` SEM `--reset`.{Style.RESET}"
+            )
+            if not force:
+                confirm = input("Deseja prosseguir com o reset total mesmo assim? [s/N]: ").strip().lower()
+                if confirm not in ("s", "sim", "y", "yes"):
+                    print(f"{Style.BLUE}[*] Execução cancelada pelo usuário.{Style.RESET}")
+                    return False
 
         # Backup único de segurança no início da execução do pipeline
         self._auto_backup("pre-run-all", skip=skip_backup)
@@ -367,7 +407,7 @@ class PipelineOrchestrator:
             self.reset(force=force, skip_backup=True)
 
         # 1. Scraping das 4 fontes
-        if not self.scrape_all():
+        if not self.scrape_all(options=opts):
             return False
 
         # 2. Carga no banco
@@ -452,6 +492,7 @@ def main():
         choices=["all", "sofascore", "fbref", "transfermarkt", "whoscored"],
         help="Fonte alvo a ser coletada"
     )
+    add_scrape_arguments(parser_scrape)
 
     # load
     parser_load = subparsers.add_parser("load", help="Carrega os dados coletados no banco de dados scout.db")
@@ -471,6 +512,7 @@ def main():
     parser_run_all.add_argument("--reset", action="store_true", help="Executa a limpeza prévia antes da coleta")
     parser_run_all.add_argument("--force", action="store_true", help="Força a execução sem confirmações interativas")
     parser_run_all.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
+    add_scrape_arguments(parser_run_all)
 
     # api
     parser_api = subparsers.add_parser("api", help="Inicia o servidor FastAPI local")
@@ -486,6 +528,14 @@ def main():
 
     args = parser.parse_args()
     orchestrator = PipelineOrchestrator()
+
+    scrape_opts = None
+    if args.command in ("scrape", "run-all"):
+        try:
+            scrape_opts = options_from_namespace(args)
+        except ValueError as exc:
+            print(f"{Style.FAIL}[!] Erro nos parâmetros de coleta: {exc}{Style.RESET}")
+            sys.exit(2)
 
     if not args.command or args.command == "status":
         orchestrator.show_status()
@@ -503,15 +553,15 @@ def main():
         orchestrator.reset(force=args.force, db_only=args.db_only, scrapers_only=args.scrapers_only, skip_backup=args.no_backup)
     elif args.command == "scrape":
         if args.source == "all":
-            orchestrator.scrape_all()
+            orchestrator.scrape_all(options=scrape_opts)
         elif args.source == "sofascore":
-            orchestrator.scrape_sofascore()
+            orchestrator.scrape_sofascore(options=scrape_opts)
         elif args.source == "fbref":
-            orchestrator.scrape_fbref()
+            orchestrator.scrape_fbref(options=scrape_opts)
         elif args.source == "transfermarkt":
-            orchestrator.scrape_transfermarkt()
+            orchestrator.scrape_transfermarkt(options=scrape_opts)
         elif args.source == "whoscored":
-            orchestrator.scrape_whoscored()
+            orchestrator.scrape_whoscored(options=scrape_opts)
     elif args.command == "load":
         if args.source == "all":
             orchestrator.load_all(skip_backup=args.no_backup)
@@ -520,7 +570,7 @@ def main():
     elif args.command == "match":
         orchestrator.match(skip_backup=args.no_backup)
     elif args.command == "run-all":
-        orchestrator.run_all(reset_first=args.reset, force=args.force, skip_backup=args.no_backup)
+        orchestrator.run_all(reset_first=args.reset, force=args.force, skip_backup=args.no_backup, options=scrape_opts)
     elif args.command == "api":
         orchestrator.start_api(host=args.host, port=args.port, reload=not args.no_reload)
     elif args.command == "dashboard":

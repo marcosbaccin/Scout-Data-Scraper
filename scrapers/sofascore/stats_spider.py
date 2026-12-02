@@ -7,6 +7,9 @@ from bs4 import BeautifulSoup
 # Permite importar o pacote core ao rodar `python scrapers/sofascore/stats_spider.py` da raiz do projeto
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from core.browser import new_chrome
+from core.leagues import sofascore_leagues_config
+from core.nationalities import is_brazil
+from core.scrape_options import ScrapeOptions, parse_scrape_options
 from core.sofascore_metrics import strip_derived
 
 DATA_DIR = "data/sofascore"
@@ -81,11 +84,22 @@ def save(final_stats):
         json.dump(final_stats, f, ensure_ascii=False, indent=4)
 
 
-def scrape_player_stats(characteristics_only=False):
+def roster_matches(player, selected_leagues, options):
+    """O atleta do elenco pertence às ligas selecionadas e ao escopo de nacionalidade pedido?"""
+    if player.get("league") not in selected_leagues:
+        return False
+    if options.br_only:
+        return is_brazil(player.get("nationality_code") or player.get("nationality"))
+    return True
+
+
+def scrape_player_stats(characteristics_only=False, options: ScrapeOptions = None):
     """
     characteristics_only=True: reaproveita as estatísticas já coletadas em STATS_FILE e
     refaz apenas a chamada de /characteristics (python stats_spider.py --characteristics-only).
     """
+    options = options or parse_scrape_options()
+    selected_leagues = set(sofascore_leagues_config(options.leagues).keys())
     if not os.path.exists(PLAYERS_FILE):
         print(f"[!] Arquivo {PLAYERS_FILE} não encontrado.")
         return
@@ -108,13 +122,18 @@ def scrape_player_stats(characteristics_only=False):
                 print(f"[*] Retomando checkpoint de estatísticas com {len(final_stats)} jogadores já coletados.")
             except Exception:
                 final_stats = []
+        if options.refresh:
+            before = len(final_stats)
+            final_stats = [p for p in final_stats if p.get("league") not in selected_leagues]
+            print(f"[*] --refresh: {before - len(final_stats)} atletas das ligas selecionadas serão recoletados.")
         done_ids = {p.get("id") for p in final_stats if p.get("id")}
         players = []
         seen_roster_ids = set(done_ids)
+        print(f"[*] {options.describe()}")
         for team_id, roster in teams_data.items():
             for p in roster:
                 pid = p.get("id")
-                if pid and pid not in seen_roster_ids:
+                if pid and pid not in seen_roster_ids and roster_matches(p, selected_leagues, options):
                     seen_roster_ids.add(pid)
                     players.append(p)
 
