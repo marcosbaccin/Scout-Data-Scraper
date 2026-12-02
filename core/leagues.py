@@ -7,6 +7,7 @@ de cada uma das 4 fontes (SofaScore, FBref, Transfermarkt e WhoScored).
 """
 from __future__ import annotations
 
+import argparse
 from typing import Dict, List, Optional, Sequence
 
 LEAGUES: Dict[str, Dict[str, object]] = {
@@ -279,3 +280,15 @@ def transfermarkt_leagues(league_codes: Optional[Sequence[str]] = None) -> Dict[
 def whoscored_leagues(league_codes: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, str]]:
     codes = resolve_leagues(league_codes)
     return {code: dict(LEAGUES[code]["whoscored"]) for code in codes}
+
+
+def parse_league_arg(argv: Optional[Sequence[str]] = None) -> List[str]:
+    """Lê `--league` da linha de comando dos loaders e retorna os códigos canônicos."""
+    parser = argparse.ArgumentParser(description="Filtro de liga para carga ETL.")
+    parser.add_argument(
+        "--league",
+        default="all",
+        help="Liga(s) a carregar separadas por vírgula (ex.: ING,ESP). Padrão: all.",
+    )
+    ns, _ = parser.parse_known_args(list(argv) if argv is not None else None)
+    return resolve_leagues(ns.league)

@@ -330,6 +330,8 @@ def save_player_data(player_info, scraped_tables):
         f.write(f"Footed: {player_info.get('footed', 'None')}\n")
         f.write(f"Height: {player_info.get('height', 'None')}\n")
         f.write(f"Weight: {player_info.get('weight', 'None')}\n")
+        f.write(f"Country: {player_info.get('team_country', 'None')}\n")
+        f.write(f"Club: {player_info.get('club_name', 'None')}\n")
 
     for table_name, df in scraped_tables.items():
         df_clean = df[df['Season'] != 'Total'] if 'Season' in df.columns else df
@@ -421,6 +423,8 @@ def run_pipeline(options: ScrapeOptions = None):
                     continue
 
                 try:
+                    player['team_country'] = team.get('country', 'None')
+                    player['club_name'] = t_name or 'None'
                     # `all_teams` (todas as ligas) valida o clube atual: transferência entre ligas monitoradas é válida
                     scraped_tables = scrape_player_data(driver, player, all_teams)
                     if scraped_tables:

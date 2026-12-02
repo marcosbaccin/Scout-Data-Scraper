@@ -281,14 +281,15 @@ python main.py scrape all
 ```
 
 ### 5. Carga no Banco de Dados (ETL)
-Processa os dumps brutos e persiste (via upsert idempotente) nas tabelas fato/dimensão:
+Processa os dumps brutos e persiste (via upsert idempotente e incremental por liga) nas tabelas fato/dimensão:
 ```powershell
 python main.py load all
+python main.py load all --league ING
 # ou individualmente: python main.py load sofascore / fbref / transfermarkt / whoscored
 ```
 
 ### 6. Resolução e Cruzamento de Identidades
-Executa o algoritmo determinístico de matching para unificar os 4 IDs em `player_mapping`:
+Executa o algoritmo determinístico de matching para unificar os 4 IDs em `player_mapping` (com desempate por nacionalidade normalizada, dupla nacionalidade e indexação em bloco para escalar a milhares de atletas):
 ```powershell
 python main.py match
 ```
@@ -330,8 +331,9 @@ python main.py api --port 8000
 
 ### 9. Testes Automatizados
 ```powershell
-python tests/test_pipeline_foundation.py # Backups automáticos, padronização de temporadas e ligas
-python tests/test_stage2_scrape_options.py # Parâmetros --league, --nationality, --refresh e parsers
+python tests/test_pipeline_foundation.py    # Backups automáticos, padronização de temporadas e ligas
+python tests/test_stage2_scrape_options.py    # Parâmetros --league, --nationality, --refresh e parsers
+python tests/test_stage3_etl_and_matching.py  # ETL incremental --league, matching multi-nacionalidade e escala 6.500+
 python tests/test_explorer_e2e.py        # API e catálogo (141 estatísticas, sem ratings)
 python tests/test_security.py            # Autenticação, rate limit, CORS e força bruta
 python tests/test_browser_ui.py          # Dashboard completo no Chromium headless (requer playwright)

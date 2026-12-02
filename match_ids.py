@@ -16,14 +16,16 @@ import re
 import sqlite3
 import sys
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from functools import lru_cache
-from typing import Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import init_db
+from core.nationalities import normalize_nationality
 from core.scouting_roles import classify_position
+from core.seasons import season_year
 from core.settings import DB_PATH
 
 CLUB_STOPWORDS = {
@@ -185,23 +187,175 @@ def dates_compatible(d1, d2) -> Tuple[bool, bool]:
     return False, False
 
 
-def names_similarity(n1: str, n2: str) -> float:
-    """Pontua similaridade entre nomes esportivos brasileiros (apelido vs nome composto)."""
+def names_similarity(n1: str, n2: str, min_threshold: float = 0.0) -> float:
+    """Pontua similaridade entre nomes esportivos internacionais (apelido, inicial + sobrenome e nome composto)."""
     a, b = normalize(n1), normalize(n2)
     if not a or not b:
         return 0.0
     if a == b:
         return 1.0
+    if min_threshold >= 0.99 and len(a) < 80 and len(b) < 80:
+        return 0.0
     ta, tb = a.split(), b.split()
-    # Um nome é prefixo/subconjunto de tokens do outro (ex: "Pedro" vs "Pedro Guilherme", "Gabriel" vs "Gabriel Magalhaes", "Bremer" vs "Gleison Bremer")
+    # Um nome é prefixo/subconjunto de tokens do outro (ex: "Pedro" vs "Pedro Guilherme", "Bremer" vs "Gleison Bremer")
     if set(ta).issubset(set(tb)) or set(tb).issubset(set(ta)):
         shortest = min(len(a), len(b))
         if shortest >= 4:
             return 0.92 if ta[0] == tb[0] or ta[-1] == tb[-1] else 0.86
+    # Inicial + sobrenome idêntico (ex: "B. Fernandes" vs "Bruno Fernandes")
+    if len(ta) >= 2 and len(tb) >= 2 and ta[-1] == tb[-1] and len(ta[-1]) >= 5 and ta[0][0] == tb[0][0]:
+        sm = SequenceMatcher(None, a, b)
+        if sm.quick_ratio() <= 0.84:
+            return 0.84
+        return max(0.84, sm.ratio())
     # Primeiro nome igual + algum sobrenome/inicial compatível
     if ta[0] == tb[0] and len(ta[0]) >= 4:
-        return max(0.78, SequenceMatcher(None, a, b).ratio())
-    return SequenceMatcher(None, a, b).ratio()
+        sm = SequenceMatcher(None, a, b)
+        if sm.quick_ratio() <= 0.78:
+            return 0.78
+        return max(0.78, sm.ratio())
+    sm = SequenceMatcher(None, a, b)
+    if min_threshold > 0.0 and (sm.real_quick_ratio() < min_threshold or sm.quick_ratio() < min_threshold):
+        return 0.0
+    return sm.ratio()
+
+
+def nationality_compatibility(
+    rec_primary: Optional[str],
+    rec_nats: Set[str],
+    cand_primary: Optional[str],
+    cand_nats: Set[str],
+    *,
+    allow_naturalized: bool = False,
+) -> Tuple[bool, float]:
+    """Avalia compatibilidade de nacionalidade entre fontes.
+
+    - Se um dos lados for nulo (`not rec_nats` ou `not cand_nats`): neutro `(True, 0.0)`.
+    - Mesma nacionalidade principal: bônus `+12.0`.
+    - Interseção com nacionalidade secundária: bônus `+6.0`.
+    - Disjuntas: Hard Veto `(False, 0.0)`, exceto se `allow_naturalized=True` (data exata + clube + nome).
+    """
+    if not rec_nats or not cand_nats:
+        return True, 0.0
+    if rec_primary and cand_primary and rec_primary == cand_primary:
+        return True, 12.0
+    if rec_nats & cand_nats:
+        return True, 6.0
+    if allow_naturalized:
+        return True, -10.0
+    return False, 0.0
+
+
+def can_allow_naturalized(
+    rec_name: str,
+    rec_birth: Optional[str],
+    cand_birth,
+    b_strong: bool,
+    t_ok: bool,
+    nsim: float,
+) -> bool:
+    """Autoriza mismatch de nacionalidade apenas para provável naturalização (mesmo clube e nome).
+
+    Quando ambas as datas existem, exige `b_strong` + clube + `nsim >= 0.85`.
+    Quando falta data em um dos lados, exige clube + nome composto quase idêntico (`>= 0.95` e >= 2 tokens).
+    """
+    has_both_dates = bool(_parse_iso_date(rec_birth) and _parse_iso_date(cand_birth))
+    if has_both_dates:
+        return bool(b_strong and t_ok and nsim >= 0.85)
+    return bool(t_ok and nsim >= 0.95 and len(normalize(rec_name).split()) >= 2)
+
+
+def player_clubs_match(rec_team: Optional[str], cand_teams: Iterable[str]) -> bool:
+    if not rec_team:
+        return False
+    return any(clubs_match(rec_team, ct) for ct in cand_teams if ct)
+
+
+def _fbref_recent_teams_map(cursor: sqlite3.Cursor) -> Dict[int, List[str]]:
+    """Calcula os clubes mais recentes no FBref usando ordenação cronológica real (`season_year`)."""
+    best_yr: Dict[int, int] = {}
+    best_pair: Dict[int, Tuple[int, int, str]] = {}
+    teams_by_yr: Dict[Tuple[int, int], List[str]] = defaultdict(list)
+
+    for tbl in ("fbref_outfield_stats", "fbref_keeper_stats"):
+        try:
+            rows = cursor.execute(
+                f"SELECT player_id, id, season, squad FROM {tbl} WHERE COALESCE(is_national_team, 0) = 0"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            continue
+        for pid, row_id, season, squad in rows:
+            if not squad:
+                continue
+            yr = season_year(season)
+            if yr > best_yr.get(pid, -1):
+                best_yr[pid] = yr
+            prev = best_pair.get(pid)
+            if prev is None or (yr, row_id) > (prev[0], prev[1]):
+                best_pair[pid] = (yr, row_id, squad)
+            if squad not in teams_by_yr[(pid, yr)]:
+                teams_by_yr[(pid, yr)].append(squad)
+
+    out: Dict[int, List[str]] = {}
+    for pid, yr in best_yr.items():
+        latest = best_pair[pid][2]
+        ordered = [latest] + [t for t in teams_by_yr[(pid, yr)] if t != latest]
+        out[pid] = ordered
+    return out
+
+
+class _CandidateIndex:
+    """Índice invertido leve (blocking) para evitar varredura O(N^2) mantendo 100% de recall."""
+
+    def __init__(self, items, get_names, get_clubs, get_birth):
+        self.items = items
+        self.by_norm_name: Dict[str, List[int]] = defaultdict(list)
+        self.by_name_tok: Dict[str, List[int]] = defaultdict(list)
+        self.by_club_tok: Dict[str, List[int]] = defaultdict(list)
+        self.by_birth_exact: Dict[Tuple[int, int, int], List[int]] = defaultdict(list)
+
+        for idx, item in enumerate(items):
+            for nm in get_names(item):
+                nn = normalize(nm)
+                if not nn:
+                    continue
+                self.by_norm_name[nn].append(idx)
+                for tok in nn.split():
+                    if len(tok) >= 4:
+                        self.by_name_tok[tok].append(idx)
+            for cl in get_clubs(item):
+                cc = canonical_club(cl)
+                if not cc:
+                    continue
+                for tok in cc.split():
+                    if len(tok) >= 2:
+                        self.by_club_tok[tok].append(idx)
+                if len(cc) >= 4:
+                    self.by_club_tok[f"__p:{cc[:4]}"].append(idx)
+            dt_val = _parse_iso_date(get_birth(item))
+            if dt_val is not None:
+                self.by_birth_exact[(dt_val.year, dt_val.month, dt_val.day)].append(idx)
+
+    def query(self, rec_name: str, rec_team: Optional[str], rec_birth: Optional[str]) -> Set[int]:
+        hits: Set[int] = set()
+        nn = normalize(rec_name)
+        if nn:
+            hits.update(self.by_norm_name.get(nn, ()))
+            for tok in nn.split():
+                if len(tok) >= 4:
+                    hits.update(self.by_name_tok.get(tok, ()))
+        cc = canonical_club(rec_team)
+        if cc:
+            for tok in cc.split():
+                if len(tok) >= 2:
+                    hits.update(self.by_club_tok.get(tok, ()))
+            if len(cc) >= 4:
+                hits.update(self.by_club_tok.get(f"__p:{cc[:4]}", ()))
+        dt_val = _parse_iso_date(rec_birth)
+        if dt_val is not None:
+            hits.update(self.by_birth_exact.get((dt_val.year, dt_val.month, dt_val.day), ()))
+            hits.update(self.by_birth_exact.get((dt_val.year, dt_val.day, dt_val.month), ()))
+        return hits
 
 
 def ensure_mapping_schema(cursor: sqlite3.Cursor):
@@ -223,15 +377,17 @@ def ensure_mapping_schema(cursor: sqlite3.Cursor):
         """)
 
 
-def match_players():
-    conn = sqlite3.connect(DB_PATH)
+def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
+    target_db = db_path or DB_PATH
+    conn = sqlite3.connect(target_db)
     cursor = conn.cursor()
     ensure_mapping_schema(cursor)
     conn.commit()
     conn.close()
 
-    init_db()  # Recria views apontando para o schema atualizado
-    conn = sqlite3.connect(DB_PATH)
+    if target_db == DB_PATH:
+        init_db()  # Recria views apontando para o schema atualizado
+    conn = sqlite3.connect(target_db)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM player_mapping")
 
@@ -249,109 +405,264 @@ def match_players():
     """)
     sofa_players = cursor.fetchall()
 
-    # 2. FBref
-    cursor.execute("""
-        SELECT p.id, p.name, p.primary_position, p.birth_date,
-               COALESCE(
-                   (SELECT squad FROM fbref_outfield_stats WHERE player_id = p.id AND is_national_team = 0 ORDER BY season DESC LIMIT 1),
-                   (SELECT squad FROM fbref_keeper_stats WHERE player_id = p.id AND is_national_team = 0 ORDER BY season DESC LIMIT 1)
-               ) AS team
-        FROM fbref_players p
-    """)
-    fbref_players = cursor.fetchall()
+    # 2. FBref (clubes resolvidos em ordem cronológica real via season_year)
+    cursor.execute("SELECT p.id, p.name, p.primary_position, p.birth_date, p.nationality FROM fbref_players p")
+    fbref_raw = cursor.fetchall()
+    fb_teams_map = _fbref_recent_teams_map(cursor)
+    fbref_players = []
+    for fb_id, fb_name, fb_pos, fb_birth, fb_nat in fbref_raw:
+        c_nat = normalize_nationality(fb_nat)
+        fbref_players.append((
+            fb_id, fb_name, fb_pos, fb_birth,
+            fb_teams_map.get(fb_id, []),
+            c_nat,
+            {c_nat} if c_nat else set(),
+            normalize(fb_name),
+        ))
 
     # 3. Transfermarkt
-    cursor.execute("SELECT id, name, position, current_club, birth_date FROM transfermarkt_players")
-    tm_players = cursor.fetchall()
+    cursor.execute(
+        "SELECT id, name, position, current_club, birth_date, nationality, secondary_nationality FROM transfermarkt_players"
+    )
+    tm_players = []
+    for tm_id, tm_name, tm_pos, tm_club, tm_birth, tm_nat, tm_sec_nat in cursor.fetchall():
+        p_nat = normalize_nationality(tm_nat)
+        s_nat = normalize_nationality(tm_sec_nat)
+        nats = {n for n in (p_nat, s_nat) if n}
+        tm_players.append((tm_id, tm_name, tm_pos, tm_club, tm_birth, p_nat, nats, normalize(tm_name)))
 
     # 4. WhoScored
-    cursor.execute("SELECT id, name, full_name, position, COALESCE(team_name, current_team), birth_date FROM whoscored_players")
-    ws_players = cursor.fetchall()
+    cursor.execute(
+        "SELECT id, name, full_name, position, COALESCE(team_name, current_team), birth_date, nationality FROM whoscored_players"
+    )
+    ws_players = []
+    for ws_id, ws_name, ws_full, ws_pos, ws_team, ws_birth, ws_nat in cursor.fetchall():
+        c_nat = normalize_nationality(ws_nat)
+        ws_players.append((
+            ws_id, ws_name, ws_full, ws_pos, ws_team, ws_birth,
+            c_nat,
+            {c_nat} if c_nat else set(),
+            normalize(ws_name),
+            normalize(ws_full) if ws_full else "",
+        ))
 
     # Espinha dorsal: todos os atletas do SofaScore
     records = {}
     for s_id, s_name, s_pos, s_team, s_nat, s_foot, s_h, s_w in sofa_players:
+        p_nat = normalize_nationality(s_nat)
         records[s_id] = {
             "sofascore_id": s_id,
             "name": s_name,
+            "norm_name": normalize(s_name),
             "pos": s_pos,
             "team": s_team,
             "birth_date": None,
+            "primary_nat": p_nat,
+            "nats": {p_nat} if p_nat else set(),
             "fbref_db_id": None,
             "transfermarkt_id": None,
             "whoscored_id": None,
             "demographics": (s_nat, s_foot, s_h, s_w),
         }
 
+    # Contagem O(1) de homônimos nos 2 lados
+    sofa_name_counts = Counter(rec["norm_name"] for rec in records.values() if rec["norm_name"])
+    fb_name_counts = Counter(row[7] for row in fbref_players if row[7])
+    tm_name_counts = Counter(row[7] for row in tm_players if row[7])
+    ws_name_counts = Counter(row[8] for row in ws_players if row[8])
+
+    # Índices invertidos para escala de ~6.500+ atletas
+    fb_index = _CandidateIndex(
+        fbref_players,
+        get_names=lambda r: (r[1],),
+        get_clubs=lambda r: r[4],
+        get_birth=lambda r: r[3],
+    )
+    tm_index = _CandidateIndex(
+        tm_players,
+        get_names=lambda r: (r[1],),
+        get_clubs=lambda r: (r[3],),
+        get_birth=lambda r: r[4],
+    )
+    ws_index = _CandidateIndex(
+        ws_players,
+        get_names=lambda r: (r[1], r[2]),
+        get_clubs=lambda r: (r[4],),
+        get_birth=lambda r: r[5],
+    )
+
     # -------------------------------------------------------------------------
     # ETAPA 1: SOFASCORE <-> FBREF (1-para-1 por maior score global)
     # -------------------------------------------------------------------------
     print("[*] Etapa 1: Vinculando FBref à base primária SofaScore...")
-    pair_candidates = []
-    for s_id, rec in records.items():
-        for fb_id, fb_name, fb_pos, fb_birth, fb_team in fbref_players:
-            if not pos_compatible(rec["pos"], fb_pos):
-                continue
-            nsim = names_similarity(rec["name"], fb_name)
-            if nsim < 0.74:
-                continue
-            t_ok = clubs_match(rec["team"], fb_team)
-            score = nsim * 100.0 + (35.0 if t_ok else 0.0)
-            # Exige clube compatível quando o nome não é idêntico (evita homônimos como Marquinhos/Matheus Cunha)
-            if t_ok or nsim >= 0.99:
-                pair_candidates.append((score, s_id, fb_id, fb_birth))
-
-    pair_candidates.sort(key=lambda x: x[0], reverse=True)
     used_sofa, used_fb = set(), set()
     fb_matches = 0
-    for score, s_id, fb_id, fb_birth in pair_candidates:
+
+    # Fast-pass exato (score máximo teórico = 147.0): reduz em >80% o trabalho do loop fuzzy em escala
+    for s_id, rec in records.items():
+        nn = rec["norm_name"]
+        if not nn or sofa_name_counts[nn] != 1 or fb_name_counts[nn] != 1 or not rec["primary_nat"]:
+            continue
+        for idx in fb_index.by_norm_name.get(nn, ()):
+            fb_id, fb_name, fb_pos, fb_birth, fb_teams, fb_pri_nat, fb_nats, fb_norm = fbref_players[idx]
+            if fb_id in used_fb or fb_pri_nat != rec["primary_nat"]:
+                continue
+            if not pos_compatible(rec["pos"], fb_pos):
+                continue
+            if player_clubs_match(rec["team"], fb_teams):
+                used_sofa.add(s_id)
+                used_fb.add(fb_id)
+                records[s_id]["fbref_db_id"] = fb_id
+                if fb_birth and fb_birth != "None":
+                    records[s_id]["birth_date"] = fb_birth
+                records[s_id]["nats"].add(fb_pri_nat)
+                fb_matches += 1
+                break
+
+    pair_candidates = []
+    for s_id, rec in records.items():
+        if s_id in used_sofa:
+            continue
+        rec_nats = rec["nats"]
+        rec_toks = len(rec["norm_name"].split())
+        for idx in fb_index.query(rec["name"], rec["team"], rec["birth_date"]):
+            fb_id, fb_name, fb_pos, fb_birth, fb_teams, fb_pri_nat, fb_nats, fb_norm = fbref_players[idx]
+            if fb_id in used_fb or not pos_compatible(rec["pos"], fb_pos):
+                continue
+            t_ok = player_clubs_match(rec["team"], fb_teams)
+            if not t_ok and rec["norm_name"] != fb_norm and len(rec["norm_name"]) < 80:
+                continue
+            disjoint_nat = bool(rec_nats and fb_nats and not (rec_nats & fb_nats))
+            _, b_strong_fb = dates_compatible(rec["birth_date"], fb_birth)
+            if disjoint_nat:
+                has_both = bool(_parse_iso_date(rec["birth_date"]) and _parse_iso_date(fb_birth))
+                if not t_ok:
+                    continue
+                if has_both and not b_strong_fb:
+                    continue
+                if not has_both and rec_toks < 2:
+                    continue
+                min_t = 0.85 if has_both else 0.95
+            else:
+                min_t = 0.74 if t_ok else 0.99
+            nsim = names_similarity(rec["name"], fb_name, min_threshold=min_t)
+            if nsim < 0.74:
+                continue
+            allow_nat = can_allow_naturalized(rec["name"], rec["birth_date"], fb_birth, b_strong_fb, t_ok, nsim)
+            nat_ok, nat_bonus = nationality_compatibility(
+                rec["primary_nat"], rec_nats, fb_pri_nat, fb_nats, allow_naturalized=allow_nat
+            )
+            if not nat_ok:
+                continue
+            score = nsim * 100.0 + (35.0 if t_ok else 0.0) + nat_bonus
+            # Exige clube compatível quando o nome não é idêntico (evita homônimos)
+            if t_ok or nsim >= 0.99:
+                pair_candidates.append((score, s_id, fb_id, fb_birth, t_ok, fb_norm, fb_pri_nat))
+
+    pair_candidates.sort(key=lambda x: x[0], reverse=True)
+    for score, s_id, fb_id, fb_birth, t_ok, fb_norm, fb_pri_nat in pair_candidates:
         if s_id in used_sofa or fb_id in used_fb:
             continue
-        # Se nome é idêntico mas há homônimos e clubes não batem, exige score >= 105
-        if score < 105.0:
-            # Verifica se o nome tem homônimo no SofaScore
-            norm_n = normalize(records[s_id]["name"])
-            homonyms = sum(1 for r in records.values() if normalize(r["name"]) == norm_n)
-            if homonyms > 1:
+        # Se o clube não bateu, exige unicidade em AMBOS os lados para evitar colisões entre homônimos
+        if not t_ok:
+            norm_n = records[s_id]["norm_name"]
+            if sofa_name_counts[norm_n] > 1 or fb_name_counts[fb_norm] > 1:
                 continue
         used_sofa.add(s_id)
         used_fb.add(fb_id)
         records[s_id]["fbref_db_id"] = fb_id
         if fb_birth and fb_birth != "None":
             records[s_id]["birth_date"] = fb_birth
+        if fb_pri_nat:
+            records[s_id]["nats"].add(fb_pri_nat)
         fb_matches += 1
 
     # -------------------------------------------------------------------------
-    # ETAPA 2: VINCULAÇÃO COM TRANSFERMARKT (usa birth_date + clube + nome)
+    # ETAPA 2: VINCULAÇÃO COM TRANSFERMARKT (usa birth_date + clube + nome + nacionalidade)
     # -------------------------------------------------------------------------
     print("[*] Etapa 2: Vinculando Transfermarkt (Valuation & Data de Nascimento)...")
+    used_sofa_tm, used_tm = set(), set()
+    tm_matches = 0
+
+    for s_id, rec in records.items():
+        nn = rec["norm_name"]
+        if not nn or sofa_name_counts[nn] != 1 or tm_name_counts[nn] != 1 or not rec["primary_nat"]:
+            continue
+        for idx in tm_index.by_norm_name.get(nn, ()):
+            tm_id, tm_name, tm_pos, tm_club, tm_birth, tm_pri_nat, tm_nats, tm_norm = tm_players[idx]
+            if tm_id in used_tm or tm_pri_nat != rec["primary_nat"]:
+                continue
+            if not pos_compatible(rec["pos"], tm_pos):
+                continue
+            if rec["birth_date"] and tm_birth:
+                _, b_strong = dates_compatible(rec["birth_date"], tm_birth)
+                if not b_strong:
+                    continue
+            if clubs_match(rec["team"], tm_club):
+                used_sofa_tm.add(s_id)
+                used_tm.add(tm_id)
+                records[s_id]["transfermarkt_id"] = tm_id
+                if not records[s_id]["birth_date"] and tm_birth:
+                    records[s_id]["birth_date"] = tm_birth
+                if tm_nats:
+                    records[s_id]["nats"].update(tm_nats)
+                tm_matches += 1
+                break
+
     tm_candidates = []
     for s_id, rec in records.items():
-        for tm_id, tm_name, tm_pos, tm_club, tm_birth in tm_players:
-            if not pos_compatible(rec["pos"], tm_pos):
+        if s_id in used_sofa_tm:
+            continue
+        rec_nats = rec["nats"]
+        rec_toks = len(rec["norm_name"].split())
+        for idx in tm_index.query(rec["name"], rec["team"], rec["birth_date"]):
+            tm_id, tm_name, tm_pos, tm_club, tm_birth, tm_pri_nat, tm_nats, tm_norm = tm_players[idx]
+            if tm_id in used_tm or not pos_compatible(rec["pos"], tm_pos):
                 continue
             b_compat, b_strong = dates_compatible(rec["birth_date"], tm_birth)
             if not b_compat:
                 continue
-            nsim = names_similarity(rec["name"], tm_name)
             t_ok = clubs_match(rec["team"], tm_club)
+            if not b_strong and not t_ok and rec["norm_name"] != tm_norm and len(rec["norm_name"]) < 80:
+                continue
+            disjoint_nat = bool(rec_nats and tm_nats and not (rec_nats & tm_nats))
+            if disjoint_nat:
+                has_both = bool(_parse_iso_date(rec["birth_date"]) and _parse_iso_date(tm_birth))
+                if not t_ok:
+                    continue
+                if has_both and not b_strong:
+                    continue
+                if not has_both and rec_toks < 2:
+                    continue
+                min_t = 0.85 if has_both else 0.95
+            elif b_strong and t_ok:
+                min_t = 0.0
+            elif b_strong:
+                min_t = 0.60
+            elif t_ok:
+                min_t = 0.78
+            else:
+                min_t = 0.99
+            nsim = names_similarity(rec["name"], tm_name, min_threshold=min_t)
+            allow_nat = can_allow_naturalized(rec["name"], rec["birth_date"], tm_birth, b_strong, t_ok, nsim)
+            nat_ok, nat_bonus = nationality_compatibility(
+                rec["primary_nat"], rec_nats, tm_pri_nat, tm_nats, allow_naturalized=allow_nat
+            )
+            if not nat_ok:
+                continue
 
             if b_strong and (nsim >= 0.60 or t_ok):
-                score = 160.0 + nsim * 50.0 + (25.0 if t_ok else 0.0)
-                tm_candidates.append((score, s_id, tm_id, tm_birth))
+                score = 160.0 + nsim * 50.0 + (25.0 if t_ok else 0.0) + nat_bonus
+                tm_candidates.append((score, s_id, tm_id, tm_birth, tm_pri_nat, tm_nats))
             elif t_ok and nsim >= 0.78:
-                score = 100.0 + nsim * 50.0
-                tm_candidates.append((score, s_id, tm_id, tm_birth))
+                score = 100.0 + nsim * 50.0 + nat_bonus
+                tm_candidates.append((score, s_id, tm_id, tm_birth, tm_pri_nat, tm_nats))
             elif nsim >= 0.99 and not (rec["birth_date"] and tm_birth):
-                norm_n = normalize(rec["name"])
-                homonyms = sum(1 for r in records.values() if normalize(r["name"]) == norm_n)
-                if homonyms == 1:
-                    tm_candidates.append((95.0, s_id, tm_id, tm_birth))
+                if sofa_name_counts[rec["norm_name"]] == 1 and tm_name_counts[tm_norm] == 1:
+                    tm_candidates.append((95.0 + nat_bonus, s_id, tm_id, tm_birth, tm_pri_nat, tm_nats))
 
     tm_candidates.sort(key=lambda x: x[0], reverse=True)
-    used_sofa_tm, used_tm = set(), set()
-    tm_matches = 0
-    for score, s_id, tm_id, tm_birth in tm_candidates:
+    for score, s_id, tm_id, tm_birth, tm_pri_nat, tm_nats in tm_candidates:
         if s_id in used_sofa_tm or tm_id in used_tm:
             continue
         used_sofa_tm.add(s_id)
@@ -359,54 +670,137 @@ def match_players():
         records[s_id]["transfermarkt_id"] = tm_id
         if not records[s_id]["birth_date"] and tm_birth:
             records[s_id]["birth_date"] = tm_birth
+        # Enriquece o conjunto de nacionalidades com a 1ª e 2ª bandeira do Transfermarkt
+        if tm_nats:
+            records[s_id]["nats"].update(tm_nats)
+            if not records[s_id]["primary_nat"] and tm_pri_nat:
+                records[s_id]["primary_nat"] = tm_pri_nat
         tm_matches += 1
 
-    # Segunda passagem FBref usando birth_date recém-descoberto via Transfermarkt!
+    # Segunda passagem FBref usando birth_date e dupla nacionalidade recém-descobertos via Transfermarkt!
+    fb_pass2_candidates = []
     for s_id, rec in records.items():
         if rec["fbref_db_id"] is not None or not rec["birth_date"]:
             continue
-        for fb_id, fb_name, fb_pos, fb_birth, fb_team in fbref_players:
+        for idx in fb_index.query(rec["name"], rec["team"], rec["birth_date"]):
+            fb_id, fb_name, fb_pos, fb_birth, fb_teams, fb_pri_nat, fb_nats, _ = fbref_players[idx]
             if fb_id in used_fb or not fb_birth:
                 continue
             b_compat, b_strong = dates_compatible(rec["birth_date"], fb_birth)
             if not b_strong:
                 continue
-            if pos_compatible(rec["pos"], fb_pos) and (names_similarity(rec["name"], fb_name) >= 0.55 or clubs_match(rec["team"], fb_team)):
-                used_fb.add(fb_id)
-                rec["fbref_db_id"] = fb_id
-                fb_matches += 1
-                break
+            if not pos_compatible(rec["pos"], fb_pos):
+                continue
+            nsim = names_similarity(rec["name"], fb_name)
+            t_ok = player_clubs_match(rec["team"], fb_teams)
+            if nsim < 0.55 and not t_ok:
+                continue
+            allow_nat = can_allow_naturalized(rec["name"], rec["birth_date"], fb_birth, b_strong, t_ok, nsim)
+            nat_ok, nat_bonus = nationality_compatibility(
+                rec["primary_nat"], rec["nats"], fb_pri_nat, fb_nats, allow_naturalized=allow_nat
+            )
+            if not nat_ok:
+                continue
+            score = 150.0 + nsim * 50.0 + (25.0 if t_ok else 0.0) + nat_bonus
+            fb_pass2_candidates.append((score, s_id, fb_id))
+
+    fb_pass2_candidates.sort(key=lambda x: x[0], reverse=True)
+    for score, s_id, fb_id in fb_pass2_candidates:
+        if records[s_id]["fbref_db_id"] is not None or fb_id in used_fb:
+            continue
+        used_fb.add(fb_id)
+        records[s_id]["fbref_db_id"] = fb_id
+        fb_matches += 1
 
     # -------------------------------------------------------------------------
-    # ETAPA 3: VINCULAÇÃO COM WHOSCORED (usa birth_date + full_name + clube)
+    # ETAPA 3: VINCULAÇÃO COM WHOSCORED (usa birth_date + full_name + clube + nacionalidade)
     # -------------------------------------------------------------------------
     print("[*] Etapa 3: Vinculando WhoScored (Características & Histórico)...")
+    used_sofa_ws, used_ws = set(), set()
+    ws_matches = 0
+
+    for s_id, rec in records.items():
+        nn = rec["norm_name"]
+        if not nn or sofa_name_counts[nn] != 1 or ws_name_counts[nn] != 1 or not rec["primary_nat"]:
+            continue
+        for idx in ws_index.by_norm_name.get(nn, ()):
+            ws_id, ws_name, ws_full, ws_pos, ws_team, ws_birth, ws_pri_nat, ws_nats, ws_norm, ws_full_norm = ws_players[idx]
+            if ws_id in used_ws or ws_pri_nat != rec["primary_nat"]:
+                continue
+            if not pos_compatible(rec["pos"], ws_pos):
+                continue
+            if rec["birth_date"] and ws_birth:
+                _, b_strong = dates_compatible(rec["birth_date"], ws_birth)
+                if not b_strong:
+                    continue
+            if clubs_match(rec["team"], ws_team):
+                used_sofa_ws.add(s_id)
+                used_ws.add(ws_id)
+                records[s_id]["whoscored_id"] = ws_id
+                ws_matches += 1
+                break
+
     ws_candidates = []
     for s_id, rec in records.items():
-        for ws_id, ws_name, ws_full, ws_pos, ws_team, ws_birth in ws_players:
-            if not pos_compatible(rec["pos"], ws_pos):
+        if s_id in used_sofa_ws:
+            continue
+        rec_nats = rec["nats"]
+        rec_toks = len(rec["norm_name"].split())
+        for idx in ws_index.query(rec["name"], rec["team"], rec["birth_date"]):
+            ws_id, ws_name, ws_full, ws_pos, ws_team, ws_birth, ws_pri_nat, ws_nats, ws_norm, ws_full_norm = ws_players[idx]
+            if ws_id in used_ws or not pos_compatible(rec["pos"], ws_pos):
                 continue
             b_compat, b_strong = dates_compatible(rec["birth_date"], ws_birth)
             if not b_compat:
                 continue
-            nsim = max(names_similarity(rec["name"], ws_name), names_similarity(rec["name"], ws_full or ""))
             t_ok = clubs_match(rec["team"], ws_team)
+            if (
+                not b_strong
+                and not t_ok
+                and rec["norm_name"] != ws_norm
+                and rec["norm_name"] != ws_full_norm
+                and len(rec["norm_name"]) < 80
+            ):
+                continue
+            disjoint_nat = bool(rec_nats and ws_nats and not (rec_nats & ws_nats))
+            if disjoint_nat:
+                has_both = bool(_parse_iso_date(rec["birth_date"]) and _parse_iso_date(ws_birth))
+                if not t_ok:
+                    continue
+                if has_both and not b_strong:
+                    continue
+                if not has_both and rec_toks < 2:
+                    continue
+                min_t = 0.85 if has_both else 0.95
+            elif b_strong and t_ok:
+                min_t = 0.0
+            elif b_strong:
+                min_t = 0.55
+            elif t_ok:
+                min_t = 0.78
+            else:
+                min_t = 0.99
+            nsim = names_similarity(rec["name"], ws_name, min_threshold=min_t)
+            if ws_full:
+                nsim = max(nsim, names_similarity(rec["name"], ws_full, min_threshold=min_t))
+            allow_nat = can_allow_naturalized(rec["name"], rec["birth_date"], ws_birth, b_strong, t_ok, nsim)
+            nat_ok, nat_bonus = nationality_compatibility(
+                rec["primary_nat"], rec_nats, ws_pri_nat, ws_nats, allow_naturalized=allow_nat
+            )
+            if not nat_ok:
+                continue
 
             if b_strong and (nsim >= 0.55 or t_ok):
-                score = 160.0 + nsim * 50.0 + (25.0 if t_ok else 0.0)
+                score = 160.0 + nsim * 50.0 + (25.0 if t_ok else 0.0) + nat_bonus
                 ws_candidates.append((score, s_id, ws_id))
             elif t_ok and nsim >= 0.78:
-                score = 100.0 + nsim * 50.0
+                score = 100.0 + nsim * 50.0 + nat_bonus
                 ws_candidates.append((score, s_id, ws_id))
             elif nsim >= 0.99 and not (rec["birth_date"] and ws_birth):
-                norm_n = normalize(rec["name"])
-                homonyms = sum(1 for r in records.values() if normalize(r["name"]) == norm_n)
-                if homonyms == 1:
-                    ws_candidates.append((95.0, s_id, ws_id))
+                if sofa_name_counts[rec["norm_name"]] == 1 and ws_name_counts[ws_norm] <= 1:
+                    ws_candidates.append((95.0 + nat_bonus, s_id, ws_id))
 
     ws_candidates.sort(key=lambda x: x[0], reverse=True)
-    used_sofa_ws, used_ws = set(), set()
-    ws_matches = 0
     for score, s_id, ws_id in ws_candidates:
         if s_id in used_sofa_ws or ws_id in used_ws:
             continue
@@ -426,12 +820,11 @@ def match_players():
             (rec["sofascore_id"], rec["fbref_db_id"], rec["transfermarkt_id"], rec["whoscored_id"], rec["name"]),
         )
 
-        # Regra de fallback demográfico: SofaScore primário -> limpa redundância no FBref se SofaScore já tiver
+        # Regra de fallback demográfico: SofaScore primário -> limpa redundância física/pé no FBref se SofaScore já tiver
+        # (mantém fbref_players.nationality preservada para futuras reconciliações incrementais).
         if rec["fbref_db_id"] is not None:
-            s_nat, s_foot, s_h, s_w = rec["demographics"]
+            _s_nat, s_foot, s_h, s_w = rec["demographics"]
             updates = []
-            if s_nat and str(s_nat).strip() and str(s_nat).lower() != "none":
-                updates.append("nationality = NULL")
             if s_foot and str(s_foot).strip() and str(s_foot).lower() != "none":
                 updates.append("footed = NULL")
             if s_h is not None:
@@ -446,11 +839,18 @@ def match_players():
     conn.close()
 
     print(f"\n[+] Tabela 'player_mapping' (Camada Gold) atualizada com sucesso!")
-    print(f"    -> {len(records)} atletas brasileiros na base Gold (SofaScore Primária: 100%).")
+    print(f"    -> {len(records)} atletas na base Gold (SofaScore Primária: 100%).")
     print(f"    -> {fb_matches}/{len(fbref_players)} atletas do FBref vinculados 1-para-1 ({fb_matches*100/max(len(fbref_players),1):.1f}%).")
     print(f"    -> {tm_matches}/{len(tm_players)} atletas do Transfermarkt vinculados 1-para-1 ({tm_matches*100/max(len(tm_players),1):.1f}%).")
     print(f"    -> {ws_matches}/{len(ws_players)} atletas do WhoScored vinculados 1-para-1 ({ws_matches*100/max(len(ws_players),1):.1f}%).")
     print(f"    -> Regra de governança demográfica aplicada em {cleared_demographics} registros do FBref.")
+
+    return {
+        "sofa_total": len(records),
+        "fbref_matched": fb_matches,
+        "tm_matched": tm_matches,
+        "ws_matched": ws_matches,
+    }
 
 
 if __name__ == "__main__":

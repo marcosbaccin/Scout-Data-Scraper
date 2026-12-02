@@ -33,7 +33,7 @@ if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 from core.backup import BACKUP_DIR, backup_database, list_backups, restore_database
-from core.leagues import ALL_LEAGUE_CODES, LEAGUES
+from core.leagues import ALL_LEAGUE_CODES, LEAGUES, resolve_leagues
 from core.scrape_options import (
     ScrapeOptions,
     add_scrape_arguments,
@@ -339,7 +339,12 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # CARGA NO BANCO DE DADOS (LOADERS)
     # -------------------------------------------------------------------------
-    def load_source(self, source: str, skip_backup: bool = False) -> bool:
+    def load_source(
+        self,
+        source: str,
+        skip_backup: bool = False,
+        leagues: Optional[Sequence[str]] = None,
+    ) -> bool:
         loaders = {
             "sofascore": ("load_sofascore.py", "Carga ETL: SofaScore -> scout.db"),
             "fbref": ("load_fbref.py", "Carga ETL: FBref -> scout.db"),
@@ -352,14 +357,22 @@ class PipelineOrchestrator:
 
         self._auto_backup(f"pre-load-{source}", skip=skip_backup)
         script, title = loaders[source]
-        return self.run_step(script, title=title)
+        extra_args = None
+        if leagues is not None:
+            league_val = "all" if set(leagues) == set(ALL_LEAGUE_CODES) else ",".join(leagues)
+            extra_args = ["--league", league_val]
+        return self.run_step(script, args=extra_args, title=title)
 
-    def load_all(self, skip_backup: bool = False) -> bool:
+    def load_all(
+        self,
+        skip_backup: bool = False,
+        leagues: Optional[Sequence[str]] = None,
+    ) -> bool:
         print_banner()
         print(f"{Style.BOLD}Iniciando Carga ETL das 4 Fontes no Banco de Dados...{Style.RESET}")
         self._auto_backup("pre-load-all", skip=skip_backup)
         for src in ["sofascore", "fbref", "transfermarkt", "whoscored"]:
-            if not self.load_source(src, skip_backup=True):
+            if not self.load_source(src, skip_backup=True, leagues=leagues):
                 return False
         print(f"\n{Style.GREEN}{Style.BOLD}[✓] Todas as 4 fontes foram carregadas com sucesso no scout.db!{Style.RESET}")
         return True
@@ -410,8 +423,8 @@ class PipelineOrchestrator:
         if not self.scrape_all(options=opts):
             return False
 
-        # 2. Carga no banco
-        if not self.load_all(skip_backup=True):
+        # 2. Carga no banco (incremental pelas ligas selecionadas)
+        if not self.load_all(skip_backup=True, leagues=opts.leagues):
             return False
 
         # 3. Cruzamento
@@ -501,6 +514,11 @@ def main():
         choices=["all", "sofascore", "fbref", "transfermarkt", "whoscored"],
         help="Fonte de dados para carga no banco"
     )
+    parser_load.add_argument(
+        "--league",
+        default="all",
+        help="Liga(s) a carregar separadas por vírgula (ex.: ING,ESP). Padrão: all.",
+    )
     parser_load.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
 
     # match
@@ -530,11 +548,18 @@ def main():
     orchestrator = PipelineOrchestrator()
 
     scrape_opts = None
+    load_leagues = None
     if args.command in ("scrape", "run-all"):
         try:
             scrape_opts = options_from_namespace(args)
         except ValueError as exc:
             print(f"{Style.FAIL}[!] Erro nos parâmetros de coleta: {exc}{Style.RESET}")
+            sys.exit(2)
+    elif args.command == "load":
+        try:
+            load_leagues = resolve_leagues(args.league)
+        except ValueError as exc:
+            print(f"{Style.FAIL}[!] Erro no parâmetro --league: {exc}{Style.RESET}")
             sys.exit(2)
 
     if not args.command or args.command == "status":
@@ -564,9 +589,9 @@ def main():
             orchestrator.scrape_whoscored(options=scrape_opts)
     elif args.command == "load":
         if args.source == "all":
-            orchestrator.load_all(skip_backup=args.no_backup)
+            orchestrator.load_all(skip_backup=args.no_backup, leagues=load_leagues)
         else:
-            orchestrator.load_source(args.source, skip_backup=args.no_backup)
+            orchestrator.load_source(args.source, skip_backup=args.no_backup, leagues=load_leagues)
     elif args.command == "match":
         orchestrator.match(skip_backup=args.no_backup)
     elif args.command == "run-all":

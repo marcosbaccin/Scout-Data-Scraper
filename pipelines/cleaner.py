@@ -1,16 +1,20 @@
+import csv
 import os
 import re
 import sys
 from datetime import datetime
+from typing import Optional, Sequence, Set
 
 import pandas as pd
 
 # Ajusta o path para importar o pacote core a partir da raiz do projeto
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.database import get_session
+from core.leagues import ALL_LEAGUE_CODES, fbref_countries, parse_league_arg, resolve_leagues
 from core.models import FbrefKeeperStat, FbrefOutfieldStat, FbrefPlayer, PlayerMapping, SofascorePlayer
+from core.nationalities import normalize_nationality
 from core.seasons import normalize_season_label
-from core.settings import FBREF_DATA_DIR as DATA_DIR
+from core.settings import BASE_DIR, FBREF_DATA_DIR as DATA_DIR
 
 KEYS = ['Season', 'Squad', 'Comp']
 SEASON_RE = re.compile(r'^\d{4}(-\d{4})?$')  # descarta cabeçalhos repetidos, NaN e subtotais ("2 Seasons")
@@ -150,11 +154,9 @@ def parse_player_info(info, is_keeper):
         except ValueError:
             birth = None
 
-    # O scraper só coleta jogadores com nacionalidade BRA no elenco; quando a página do jogador
-    # não traz "Citizenship" (~30% dos casos) assumimos o filtro de coleta.
-    nationality = info.get('Nationality')
-    if not nationality or nationality == 'None':
-        nationality = 'Brazil'
+    # Normaliza nacionalidade mantendo NULL se a página não informou cidadania
+    # (pastas antigas já possuem Nationality: Brazil gravado no info.txt).
+    nationality = normalize_nationality(info.get('Nationality'))
 
     foot = info.get('Footed')
     foot = foot if foot and foot != 'None' else None
@@ -169,13 +171,45 @@ def parse_player_info(info, is_keeper):
     )
 
 
-def process_players():
-    session = get_session()
-    print("[*] Iniciando o Pipeline de Limpeza e Carga de Dados (FBref)...")
-    loaded = skipped = 0
+def _load_target_clubs(target_countries: Sequence[str], teams_csv: Optional[str] = None) -> Set[str]:
+    csv_path = teams_csv or os.path.join(BASE_DIR, "scrapers", "fbref", "teams_to_scrape.csv")
+    if not os.path.exists(csv_path):
+        return set()
+    clubs: Set[str] = set()
+    with open(csv_path, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            country = row.get("country") or ""
+            team = (row.get("team") or "").strip()
+            if team and any(c in country for c in target_countries):
+                clubs.add(team.casefold())
+    return clubs
 
-    # Cache de jogadores do Sofascore mapeados para respeitar a regra:
-    # nationality, footed, height, weight só são persistidas se NÃO foram coletadas no SofaScore
+
+def _country_matches(country_val: Optional[str], target_countries: Sequence[str]) -> bool:
+    if not country_val or country_val == "None":
+        return False
+    return any(c in country_val for c in target_countries)
+
+
+def process_players(
+    league_codes: Optional[Sequence[str]] = None,
+    data_dir: str = DATA_DIR,
+    teams_csv: Optional[str] = None,
+    db_session=None,
+):
+    codes = resolve_leagues(league_codes)
+    all_leagues = set(codes) == set(ALL_LEAGUE_CODES)
+    target_countries = [] if all_leagues else fbref_countries(codes)
+    target_clubs = set() if all_leagues else _load_target_clubs(target_countries, teams_csv=teams_csv)
+
+    owns_session = db_session is None
+    session = db_session or get_session()
+    scope_desc = "todas as ligas" if all_leagues else ", ".join(codes)
+    print(f"[*] Iniciando o Pipeline de Limpeza e Carga de Dados (FBref - {scope_desc})...")
+    loaded = skipped = filtered_out = 0
+
+    # Cache de jogadores do Sofascore mapeados para respeitar a regra de fallback demográfico
+    # (mantém fbref_players.nationality intacta para o entity matching incremental).
     sofa_lookup = {}
     try:
         mappings = session.query(PlayerMapping).all()
@@ -187,8 +221,8 @@ def process_players():
     except Exception:
         pass
 
-    for player_id in sorted(os.listdir(DATA_DIR)):
-        player_dir = os.path.join(DATA_DIR, player_id)
+    for player_id in sorted(os.listdir(data_dir)):
+        player_dir = os.path.join(data_dir, player_id)
         info_file = os.path.join(player_dir, 'info.txt')
         if not os.path.isdir(player_dir) or not os.path.exists(info_file):
             continue
@@ -198,16 +232,40 @@ def process_players():
             info.get('Position', '').startswith('GK')
             or any(os.path.exists(os.path.join(player_dir, f"stats_keeper_{s}.csv")) for s in SCOPES)
         )
+        model = FbrefKeeperStat if is_keeper else FbrefOutfieldStat
+        maps = KEEPER_MAPS if is_keeper else OUTFIELD_MAPS
+
+        prefetched_df = None
+        if not all_leagues:
+            info_country = info.get('Country')
+            if info_country and info_country != 'None':
+                if not _country_matches(info_country, target_countries):
+                    filtered_out += 1
+                    continue
+            elif target_clubs:
+                info_club = info.get('Club')
+                if info_club and info_club != 'None':
+                    if info_club.strip().casefold() not in target_clubs:
+                        filtered_out += 1
+                        continue
+                else:
+                    prefetched_df = build_stats(player_dir, maps)
+                    if prefetched_df is None:
+                        filtered_out += 1
+                        continue
+                    squads = {str(sq).strip().casefold() for sq in prefetched_df['Squad'].dropna().unique()}
+                    if not (squads & target_clubs):
+                        filtered_out += 1
+                        continue
+
         fields = parse_player_info(info, is_keeper)
 
         # Upsert: recarrega jogador e estatísticas (pipeline idempotente)
         player = session.query(FbrefPlayer).filter_by(fbref_id=player_id).first()
 
-        # Se já mapeado no Sofascore e o Sofascore possui a coluna, não persiste no FBref
+        # Se já mapeado no Sofascore e o Sofascore possui a coluna física/pé, não duplica no FBref
         if player and player.id in sofa_lookup:
             sp = sofa_lookup[player.id]
-            if sp.nationality:
-                fields['nationality'] = None
             if sp.footed:
                 fields['footed'] = None
             if sp.height is not None:
@@ -225,12 +283,7 @@ def process_players():
             player.keeper_stats.clear()
         session.flush()
 
-        if is_keeper:
-            df = build_stats(player_dir, KEEPER_MAPS)
-            model = FbrefKeeperStat
-        else:
-            df = build_stats(player_dir, OUTFIELD_MAPS)
-            model = FbrefOutfieldStat
+        df = prefetched_df if prefetched_df is not None else build_stats(player_dir, maps)
 
         if df is None:
             skipped += 1
@@ -243,9 +296,11 @@ def process_players():
             session.commit()
 
     session.commit()
-    session.close()
-    print(f"\n[+] Pipeline finalizado! {loaded} jogadores com estatísticas, {skipped} sem estatísticas.")
+    if owns_session:
+        session.close()
+    print(f"\n[+] Pipeline finalizado! {loaded} jogadores com estatísticas, {skipped} sem estatísticas"
+          f"{f', {filtered_out} de outras ligas ignorados' if filtered_out else ''}.")
 
 
 if __name__ == "__main__":
-    process_players()
+    process_players(league_codes=parse_league_arg())
