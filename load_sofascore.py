@@ -16,6 +16,7 @@ import sys
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import get_session
 from core.models import SofascoreCharacteristic, SofascorePlayer, SofascorePlayerPosition, SofascoreStat
+from core.seasons import normalize_season_label
 from core.settings import SOFASCORE_DATA_DIR
 from core.sofascore_metrics import DERIVED_METRICS, RAW_METRICS, column_name
 
@@ -104,7 +105,7 @@ def build_sofascore_db():
             metrics = s.get('statistics') or {}
             row = dict(
                 player_id=p_id, tournament_id=key[1], season_id=key[2], team_id=key[3],
-                season=s.get('year'), competition=tournament.get('name'), squad=team.get('name'),
+                season=normalize_season_label(s.get('year')), competition=tournament.get('name'), squad=team.get('name'),
             )
             for metric, value in metrics.items():
                 if metric in RAW_METRICS:

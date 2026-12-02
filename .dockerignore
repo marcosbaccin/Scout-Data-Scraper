@@ -15,6 +15,7 @@ __pycache__/
 *.sqlite
 *.sqlite3
 scout_backup*
+backups/
 *.db-journal
 *.db-wal
 data/

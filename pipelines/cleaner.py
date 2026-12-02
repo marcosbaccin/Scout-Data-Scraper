@@ -9,6 +9,7 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.database import get_session
 from core.models import FbrefKeeperStat, FbrefOutfieldStat, FbrefPlayer, PlayerMapping, SofascorePlayer
+from core.seasons import normalize_season_label
 from core.settings import FBREF_DATA_DIR as DATA_DIR
 
 KEYS = ['Season', 'Squad', 'Comp']
@@ -85,6 +86,7 @@ def read_category(player_dir, cat, scope, col_map):
     df = df.loc[:, ~df.columns.duplicated()]
 
     out = df[KEYS].copy()
+    out['Season'] = out['Season'].map(normalize_season_label)
     for src, dst in col_map.items():
         if src in df.columns:
             out[dst] = _to_number(df[src], as_float=dst in FLOAT_COLS)
@@ -129,7 +131,8 @@ def stats_rows(df, model, player_id):
         for key, val in record.items():
             col = {'Season': 'season', 'Squad': 'squad', 'Comp': 'comp'}.get(key, key)
             if col in columns:
-                data[col] = _clean(val)
+                cleaned = _clean(val)
+                data[col] = normalize_season_label(cleaned) if col == 'season' and cleaned is not None else cleaned
         rows.append(model(**data))
     return rows
 

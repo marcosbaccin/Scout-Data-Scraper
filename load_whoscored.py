@@ -13,7 +13,8 @@ import sys
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import get_session, init_db
-from core.models import WhoscoredPlayer, WhoscoredTeam
+from core.models import WhoscoredPlayer, WhoscoredPlayerSeasonStat, WhoscoredTeam
+from core.seasons import normalize_season_label
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TEAMS_JSON = os.path.join(BASE_DIR, "scrapers", "whoscored", "data", "teams_with_characteristics.json")
@@ -21,7 +22,6 @@ PLAYERS_DETAILED_JSON = os.path.join(BASE_DIR, "scrapers", "whoscored", "data", 
 PLAYERS_BASIC_JSON = os.path.join(BASE_DIR, "scrapers", "whoscored", "data", "brazilian_players.json")
 SEASON_STATS_JSON = os.path.join(BASE_DIR, "scrapers", "whoscored", "data", "players_season_stats.json")
 
-from core.models import WhoscoredPlayer, WhoscoredPlayerSeasonStat, WhoscoredTeam
 import datetime as dt
 
 
@@ -126,7 +126,7 @@ def load_whoscored_db():
         s_loaded = s_updated = 0
         for s in stats_data:
             pid = s.get("player_id")
-            season = s.get("season")
+            season = normalize_season_label(s.get("season"))
             team = s.get("team")
             comp = s.get("competition")
             if not pid or not season or not team or not comp:

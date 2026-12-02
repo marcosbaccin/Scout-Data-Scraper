@@ -37,6 +37,7 @@ htmlcov/
 *.db-wal
 !scout.db
 scout_backup*
+backups/
 
 # ==========================================
 # Dumps de Coleta, Dados Brutos & Checkpoints
