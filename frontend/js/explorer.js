@@ -35,6 +35,7 @@
             roles: [],
             positions: [],
             leagues: [],
+            nationalities: [],
             teams: [],
             foot: [],
             age_min: null,
@@ -194,9 +195,13 @@
     function renderTopMeta() {
         const el = document.getElementById('ex-meta-caption');
         if (!el || !Ex.schema) return;
+        const natCount = (Ex.schema.nationalities || []).length;
+        const natInfo = natCount > 1
+            ? `&nbsp;•&nbsp; <strong>${natCount}</strong> nacionalidades`
+            : '';
         el.innerHTML = `
             📅 Dados atualizados em: <strong>${esc(Ex.schema.data_updated_at)}</strong>
-            &nbsp;•&nbsp; <strong>${Ex.schema.total_players}</strong> atletas brasileiros monitorados
+            &nbsp;•&nbsp; <strong>${Ex.schema.total_players}</strong> atletas monitorados${natInfo}
             &nbsp;•&nbsp; <strong>${Ex.schema.stats.length}</strong> estatísticas configuráveis nas 4 fontes
         `;
     }
@@ -569,6 +574,11 @@
             <div id="ex-range-weight"></div>
 
             <div class="ex-field">
+                <label class="filter-label">Nacionalidade</label>
+                <div id="ex-multi-nationalities"></div>
+            </div>
+
+            <div class="ex-field">
                 <label class="filter-label">Liga Atual (11 Ligas Alvo)</label>
                 <div id="ex-multi-leagues"></div>
             </div>
@@ -673,7 +683,22 @@
             setRange: (mn, mx) => { Ex.identity.weight_min = mn; Ex.identity.weight_max = mx; scheduleSearch(); },
         });
 
-        // Multi-selects: Leagues, Teams, Strengths, Weaknesses
+        // Multi-selects: Nationalities, Leagues, Teams, Strengths, Weaknesses
+        Ex.multiWidgets.nationalities = createMultiSelect({
+            container: document.getElementById('ex-multi-nationalities'),
+            placeholder: 'Buscar país (Brasil, Inglaterra, Argentina, Portugal)...',
+            options: (Ex.schema.nationalities || []).map(n => ({
+                value: n.value,
+                label: n.label || n.value,
+                meta: `${n.players} atl.${n.code ? ' · ' + n.code : ''}`,
+            })),
+            getSelected: () => Ex.identity.nationalities,
+            onChange: (vals) => {
+                Ex.identity.nationalities = vals;
+                scheduleSearch();
+            },
+        });
+
         Ex.multiWidgets.leagues = createMultiSelect({
             container: document.getElementById('ex-multi-leagues'),
             placeholder: 'Buscar país / liga...',
@@ -762,7 +787,7 @@
             const allOpts = getOptions ? getOptions() : options;
             // Mostra selecionados no topo
             const filtered = allOpts
-                .filter(o => !q || fold(o.label + ' ' + (o.meta || '')).includes(q))
+                .filter(o => !q || fold(o.label + ' ' + (o.meta || '') + ' ' + o.value).includes(q))
                 .sort((a, b) => Number(sel.has(b.value)) - Number(sel.has(a.value)));
 
             if (filtered.length === 0) {
@@ -1298,6 +1323,17 @@
         if (id.weight_min !== null || id.weight_max !== null) {
             idChips.push({ label: `Peso: ${id.weight_min ?? '…'}–${id.weight_max ?? '…'} kg`, clear: () => { id.weight_min = id.weight_max = null; Ex.idWidgets.weight?.refresh(); } });
         }
+        if (id.nationalities && id.nationalities.length) {
+            const nMap = Object.fromEntries((Ex.schema.nationalities || []).map(n => [n.value, n.label || n.value]));
+            const names = id.nationalities.slice(0, 2).map(v => nMap[v] || v).join(', ');
+            idChips.push({
+                label: `Nacionalidade: ${names}${id.nationalities.length > 2 ? ` +${id.nationalities.length - 2}` : ''}`,
+                clear: () => {
+                    id.nationalities = [];
+                    Ex.multiWidgets.nationalities?.refresh();
+                },
+            });
+        }
         if (id.leagues.length) {
             idChips.push({ label: `Ligas (${id.leagues.length})`, clear: () => { id.leagues = []; Ex.multiWidgets.leagues?.refresh(); Ex.multiWidgets.teams?.refresh(); } });
         }
@@ -1405,6 +1441,7 @@
             const initials = p.name.split(' ').map(w => w[0]).slice(0, 2).join('');
             const posList = p.positions && p.positions.length ? p.positions.join(', ') : (p.position_raw || p.scout_role);
             const ageTxt = p.age !== null ? `<strong>${p.age} anos</strong>` : '';
+            const natTxt = p.nationality_label || p.nationality || '';
             const footTxt = p.footed ? (footMap[p.footed] || p.footed) : '';
             const hwTxt = [p.height ? `${p.height} cm` : '', p.weight ? `${p.weight} kg` : ''].filter(Boolean).join(' / ');
             const mins = p.scope?.minutes_played !== null && p.scope?.minutes_played !== undefined
@@ -1450,6 +1487,7 @@
                                 </div>
                                 <div class="ex-card-meta">
                                     ${ageTxt ? `<span>${ageTxt}</span>` : ''}
+                                    ${natTxt ? `<span>🌍 ${esc(natTxt)}</span>` : ''}
                                     <span>🛡️ <strong>${esc(p.current_team || 'Sem clube')}</strong> (${esc(p.current_league || 'N/A')})</span>
                                     ${footTxt ? `<span>👟 ${esc(footTxt)}</span>` : ''}
                                     ${hwTxt ? `<span>📏 ${esc(hwTxt)}</span>` : ''}
@@ -1599,6 +1637,7 @@
             roles: [],
             positions: [],
             leagues: [],
+            nationalities: [],
             teams: [],
             foot: [],
             age_min: null,

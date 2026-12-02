@@ -66,6 +66,24 @@ try:
         assert not any("rating" in s.lower() for s in sort_options), f"Rating encontrado nas opções de ordenação: {sort_options}"
         print("[UI-Explorador] Ordenação validada: 100% livre de rating!")
 
+        # 1.2 Valida filtro de Nacionalidade, ausência de texto restritivo e chip interativo no Explorador
+        meta_caption = page.locator("#ex-meta-caption").inner_text()
+        assert "atletas monitorados" in meta_caption and "brasileiros" not in meta_caption.lower(), (
+            f"Caption inesperada: {meta_caption}"
+        )
+        nat_opts = page.locator("#ex-multi-nationalities input[type='checkbox']").count()
+        assert nat_opts >= 1, "Filtro #ex-multi-nationalities não renderizou opções!"
+        first_card_text = page.locator(".ex-card").first.inner_text()
+        assert "🌍" in first_card_text, f"Badge de nacionalidade não exibido no card: {first_card_text}"
+
+        page.locator("#ex-multi-nationalities input[type='checkbox'][value='Brazil']").check()
+        page.wait_for_selector("#ex-chips .ex-chip", timeout=5000)
+        chip_txt = page.locator("#ex-chips").inner_text()
+        assert "Nacionalidade: Brasil" in chip_txt, f"Chip de nacionalidade ausente: {chip_txt}"
+        page.locator("#ex-chips .ex-chip button").first.click()
+        page.wait_for_timeout(300)
+        print("[UI-Explorador] Filtro de Nacionalidade, badge nos cards e chip removível validados!")
+
         # 2. Clica em "Raio-X & Radar" do primeiro atleta no Explorador
         page.locator("button[data-action='radar']").first.click()
         page.wait_for_selector("#dossier-all-stats details.rx-cat-card", timeout=12000)
@@ -118,12 +136,27 @@ try:
         assert page.locator("#dossier-all-stats tr[data-stat-key]").count() == 141
 
         # 7. Clica em "⚔️ Comparar" no primeiro atleta similar para sobrepor no Radar e na tabela de 141 estatísticas
+        main_opt_count = page.locator("#dossier-player-select option").count()
+        assert 1 <= main_opt_count <= 82, f"Seletor sob demanda deveria limitar DOM options (<=82), obteve {main_opt_count}"
+        hero_bio = page.locator("#dossier-hero").inner_text()
+        assert "🌍" in hero_bio, f"Nacionalidade ausente no hero do Raio-X: {hero_bio}"
+        assert page.locator("#similar-nationality option").count() >= 2, "Filtro #similar-nationality sem opções!"
+        print(f"[UI-RaioX] Seletor escalável ({main_opt_count} opções no DOM <= 80) + nacionalidade no Hero validados!")
+
         page.locator("#similar-list .rx-btn-compare-mini").first.click()
         page.wait_for_timeout(600)
         clear_hidden = page.locator("#dossier-compare-clear").is_hidden()
         hero_text = page.locator("#dossier-hero").inner_text()
         print(f"[UI-RaioX] Comparação 2º atleta ativada -> botão limpar visível={not clear_hidden} | 'Comparando no Radar' no hero={'Comparando no Radar' in hero_text}")
         assert not clear_hidden and "Comparando no Radar" in hero_text
+
+        # 7.1 Testa busca sob demanda server-side no seletor principal do Raio-X
+        page.click("#dossier-compare-clear")
+        page.fill("#dossier-player-search", "Alisson")
+        page.wait_for_timeout(650)
+        alisson_hero = page.locator("#dossier-hero .dossier-name").inner_text()
+        assert "Alisson" in alisson_hero, f"Busca sob demanda por 'Alisson' não carregou o atleta: {alisson_hero}"
+        print(f"[UI-RaioX] Busca sob demanda server-side ('Alisson') -> carregou '{alisson_hero}'!")
 
         # 8. Navega para Tab 3: Rankings & Líderes e valida as 141 estatísticas
         page.click("button.nav-tab-btn[data-tab='rankings']")
@@ -135,6 +168,23 @@ try:
             for forbidden in ["[FBref]", "[WhoScored]", "[SofaScore]", "Rating SofaScore", "Rating WhoScored"]:
                 assert forbidden.lower() not in ropt.lower(), f"Tag proibida encontrada no seletor de ranking: {ropt}"
         print("[UI-Rankings] 141 estatísticas verificadas no Rankings & Líderes (sem menção a fontes nem ratings)")
+
+        # 8.1 Valida seletor de Nacionalidade no Rankings & Líderes
+        rk_nat_opts = page.locator("#ranking-nationality option").count()
+        assert rk_nat_opts >= 2, f"Esperava opções em #ranking-nationality, obteve {rk_nat_opts}"
+        page.select_option("#ranking-nationality", "Brazil")
+        page.wait_for_selector("#rankings-table-body tr td:nth-child(2)", timeout=8000)
+        print("[UI-Rankings] Filtro #ranking-nationality ('Brazil') validado!")
+
+        # 9. Auditoria multi-viewport (zero overflow horizontal nas 3 abas)
+        for vw, vh in [(360, 800), (390, 844), (480, 854), (768, 1024), (1080, 900), (1440, 900)]:
+            page.set_viewport_size({"width": vw, "height": vh})
+            for tab_id in ("explorador", "dossier", "rankings"):
+                page.click(f"button.nav-tab-btn[data-tab='{tab_id}']")
+                page.wait_for_timeout(120)
+                overflow = page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
+                assert overflow <= 1, f"Overflow horizontal ({overflow}px) em {vw}x{vh} na aba {tab_id}!"
+        print("[UI-Responsivo] Zero overflow horizontal confirmado em 6 viewports (360px a 1440px) nas 3 abas!")
 
         browser.close()
 

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Scout Data Intelligence - Plataforma Profissional de Scouting</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚽</text></svg>">
-    <meta name="description" content="Plataforma de inteligência e análise de scouting para atletas brasileiros nas 11 principais ligas globais.">
+    <meta name="description" content="Plataforma de inteligência e análise de scouting nas 11 principais ligas globais de futebol.">
 
     <!-- Google Fonts: Inter & Outfit -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -78,7 +78,7 @@
                 <div class="ex-about-grid">
                     <div>
                         <h4>1. Recorte &amp; Identificação</h4>
-                        <p>Defina o recorte temporal (última temporada com amostra, temporadas específicas ou carreira), minutagem mínima e filtros demográficos (idade, posição, pé, altura, valor de mercado, liga, clube e características).</p>
+                        <p>Defina o recorte temporal (última temporada com amostra, temporadas específicas ou carreira), minutagem mínima e filtros demográficos (idade, nacionalidade, posição, pé, altura, valor de mercado, liga, clube e características).</p>
                     </div>
                     <div>
                         <h4>2. Todos os Atributos Estatísticos</h4>
@@ -246,7 +246,7 @@
                         <label class="filter-label" for="dossier-player-search">Buscar &amp; Selecionar Atleta</label>
                         <div class="rx-Combo">
                             <input id="dossier-player-search" type="search" class="ex-input-sm"
-                                   placeholder="Filtrar atleta ou clube (ex: Raphinha, Pedro, Flamengo)...">
+                                   placeholder="Filtrar por nome, clube ou país (ex: Raphinha, Pedro, Arsenal, Brasil)...">
                             <select id="dossier-player-select" class="filter-select"></select>
                         </div>
                     </div>
@@ -255,7 +255,7 @@
                         <label class="filter-label" for="dossier-compare-search">Comparar no Radar (2º Atleta Opcional)</label>
                         <div class="rx-Combo">
                             <input id="dossier-compare-search" type="search" class="ex-input-sm"
-                                   placeholder="Filtrar 2º atleta p/ sobrepor...">
+                                   placeholder="Filtrar 2º atleta por nome, clube ou país...">
                             <div style="display: flex; gap: 0.4rem;">
                                 <select id="dossier-compare-select" class="filter-select" style="flex: 1;">
                                     <option value="">Sem comparação (apenas atleta principal)</option>
@@ -363,7 +363,14 @@
 
                     <!-- Atletas Similares -->
                     <div class="info-panel-card">
-                        <h4 class="card-heading" style="color: var(--accent-gold);">👥 Atletas Brasileiros Mais Similares</h4>
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.35rem;">
+                            <h4 class="card-heading" style="color: var(--accent-gold); margin: 0;">👥 Atletas Mais Similares</h4>
+                            <select id="similar-nationality" class="filter-select"
+                                    style="padding: 0.28rem 0.55rem; font-size: 0.75rem; width: auto; max-width: 185px;"
+                                    aria-label="Filtrar nacionalidade dos atletas similares">
+                                <option value="">Todas as nacionalidades</option>
+                            </select>
+                        </div>
                         <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.75rem;">
                             Proximidade euclidiana calculada sobre os eixos ativos do Radar dentro da mesma função tática.
                         </p>
@@ -419,7 +426,7 @@
                 <div class="ex-topbar-left">
                     <h1 class="ex-hero-title">Rankings &amp; Líderes por Atributo 🏆</h1>
                     <p class="ex-hero-sub">
-                        Classifique os melhores atletas brasileiros em qualquer uma das 141 estatísticas coletadas e compare com as métricas de referência por posição.
+                        Classifique os líderes entre os atletas monitorados em qualquer uma das 141 estatísticas coletadas e compare com as métricas de referência por posição.
                     </p>
                 </div>
             </div>
@@ -481,6 +488,13 @@
                     </div>
 
                     <div class="filter-group">
+                        <label class="filter-label" for="ranking-nationality">Nacionalidade</label>
+                        <select id="ranking-nationality" class="filter-select">
+                            <option value="">Todas as Nacionalidades</option>
+                        </select>
+                    </div>
+
+                    <div class="filter-group rk-span-2">
                         <label class="filter-label" for="ranking-season">Recorte de Temporada</label>
                         <select id="ranking-season" class="filter-select">
                             <option value="latest" selected>Última temporada c/ amostra</option>
