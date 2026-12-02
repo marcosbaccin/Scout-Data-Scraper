@@ -12,7 +12,7 @@ Rótulos desconhecidos são devolvidos sem alteração (nunca se perde informaç
 from __future__ import annotations
 
 import unicodedata
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # (nome canônico EN, alpha2, código FIFA/FBref, nome PT, aliases extras)
 _COUNTRIES = [
@@ -168,11 +168,16 @@ def _fold(value: Any) -> str:
 _LOOKUP: Dict[str, str] = {}
 _PT_NAMES: Dict[str, str] = {}
 _ALPHA2: Dict[str, str] = {}
+_VARIANTS: Dict[str, Tuple[str, ...]] = {}
 for _en, _a2, _fifa, _pt, _extra in _COUNTRIES:
-    for _key in (_en, _a2, _fifa, _pt, *_extra):
+    _seen_var: List[str] = []
+    for _key in (_en, _pt, _a2, _fifa, *_extra):
         _LOOKUP.setdefault(_fold(_key), _en)
+        if _key and _key not in _seen_var:
+            _seen_var.append(_key)
     _PT_NAMES[_en] = _pt
     _ALPHA2[_en] = _a2
+    _VARIANTS[_en] = tuple(_seen_var)
 
 
 def normalize_nationality(value: Any) -> Optional[str]:
@@ -193,6 +198,18 @@ def nationality_pt(value: Any) -> Optional[str]:
     if not canonical:
         return None
     return _PT_NAMES.get(canonical, canonical)
+
+
+def nationality_variants(value: Any) -> List[str]:
+    """Todas as grafias conhecidas (EN, PT, alpha2, FIFA, aliases) da nacionalidade informada."""
+    canonical = normalize_nationality(value)
+    if not canonical:
+        return []
+    variants = list(_VARIANTS.get(canonical, (canonical,)))
+    raw = str(value).strip()
+    if raw and raw not in variants:
+        variants.append(raw)
+    return variants
 
 
 def is_brazil(value: Any) -> bool:

@@ -19,10 +19,11 @@ def _enable_sqlite_fk(dbapi_connection, _):
 SessionLocal = sessionmaker(bind=engine)
 
 
-def init_db():
+def init_db(target_engine=None):
     """Cria as tabelas (se não existirem) e recria as views de métricas derivadas."""
-    Base.metadata.create_all(engine)
-    with engine.begin() as conn:
+    eng = target_engine or engine
+    Base.metadata.create_all(eng)
+    with eng.begin() as conn:
         for name, select_sql in VIEWS.items():
             conn.execute(text(f"DROP VIEW IF EXISTS {name}"))
             conn.execute(text(f"CREATE VIEW {name} AS {select_sql}"))

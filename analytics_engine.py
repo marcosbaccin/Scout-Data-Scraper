@@ -26,6 +26,7 @@ import pandas as pd
 
 # Permite importação dos módulos centrais
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from core.nationalities import normalize_nationality
 from core.scouting_roles import classify_position
 from core.seasons import season_year
 from core.settings import DB_PATH
@@ -123,6 +124,7 @@ class ScoutAnalyticsEngine:
         competition: Optional[str] = None,
         min_minutes: int = 450,
         scout_role: Optional[str] = None,
+        nationality: Optional[str] = None,
     ) -> pd.DataFrame:
         """
         Retorna a base Gold com P90 calculado e Percentis ranqueados dentro de cada grupo posicional.
@@ -133,13 +135,21 @@ class ScoutAnalyticsEngine:
         mtime = os.path.getmtime(self.db_path)
         cache_key = (mtime, season or "", competition or "", int(min_minutes))
 
+        def _filter_slice(base_df: pd.DataFrame) -> pd.DataFrame:
+            out = base_df
+            if scout_role:
+                out = out[out['scout_role'] == scout_role]
+            if nationality and str(nationality).strip():
+                canon_nat = normalize_nationality(nationality)
+                if canon_nat:
+                    out = out[out['nationality'].map(normalize_nationality) == canon_nat]
+            return out.reset_index(drop=True) if (scout_role or nationality) else out.copy()
+
         with self._lock:
             cached = self._cache.get(cache_key)
             if cached is not None:
                 self._cache.move_to_end(cache_key)
-                if scout_role:
-                    return cached[cached['scout_role'] == scout_role].reset_index(drop=True)
-                return cached.copy()
+                return _filter_slice(cached)
 
         conn = self._get_connection()
         where_clauses = ["minutes_played >= ?"]
@@ -199,9 +209,7 @@ class ScoutAnalyticsEngine:
             while len(self._cache) > 12:
                 self._cache.popitem(last=False)
 
-        if scout_role:
-            return df[df['scout_role'] == scout_role].reset_index(drop=True)
-        return df.copy()
+        return _filter_slice(df)
 
     def get_player_dossier(
         self,
