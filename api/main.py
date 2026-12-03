@@ -344,10 +344,10 @@ def get_player_dossier(
     player_id: str,
     season: Optional[str] = Query(None, description="Temporada analítica ('latest', 'all', '26/27', '2026', '25/26', '2025'...)"),
     min_minutes: int = Query(450, ge=0, description="Minutos mínimos jogados no universo posicional de percentis"),
-    metrics: Optional[List[str]] = Query(None, description="Lista opcional de chaves das 141 estatísticas para os eixos do Radar"),
+    metrics: Optional[List[str]] = Query(None, description="Lista opcional de chaves das 142 estatísticas para os eixos do Radar"),
 ):
     """
-    Retorna o Raio-X & Radar completo do atleta com TODAS as 141 estatísticas agrupadas nas 12 categorias
+    Retorna o Raio-X & Radar completo do atleta com TODAS as 142 estatísticas agrupadas nas 12 categorias
     (Total/Taxa, Por 90', Média da Função e Percentil Posicional), além dos eixos do Radar e atributos qualitativos.
     """
     dossier = get_explorer_engine().dossier(
@@ -370,7 +370,7 @@ def get_similar_players(
     season: Optional[str] = Query(None, description="Temporada para cálculo da similaridade ('latest', 'all', ou temporada específica)"),
     top_n: int = Query(5, ge=1, le=20, description="Quantidade de atletas similares a retornar"),
     min_minutes: int = Query(450, ge=0, description="Minutos mínimos jogados"),
-    metrics: Optional[List[str]] = Query(None, description="Lista opcional das 141 estatísticas para ponderar a similaridade"),
+    metrics: Optional[List[str]] = Query(None, description="Lista opcional das 142 estatísticas para ponderar a similaridade"),
     nationality: Optional[str] = Query(None, description="Filtrar atletas similares por nacionalidade"),
 ):
     """
@@ -394,7 +394,7 @@ def get_similar_players(
 
 @app.get("/analytics/rankings", tags=["Analytics & Radar"])
 def get_metric_rankings(
-    metric: str = Query("goals", description="Qualquer uma das 141 estatísticas do catálogo (ex: goals, expected_goals, assists, key_passes, tackles, saves_pct, top_speed, fbref_team_ppm...)"),
+    metric: str = Query("goals", description="Qualquer uma das 142 estatísticas do catálogo (ex: goals, expected_goals, assists, key_passes, tackles, saves_pct, top_speed, fbref_team_ppm...)"),
     mode: str = Query("auto", pattern="^(auto|p90|total)$", description="Critério do ranking: 'auto' (p90 se aplicável), 'p90' (por 90 min) ou 'total' (valor agregado / taxa)"),
     order: str = Query("desc", pattern="^(desc|asc)$", description="Direção: 'desc' (maiores) ou 'asc' (menores)"),
     role: Optional[str] = Query(None, description="Filtrar por função tática (ST, WNG, CM_AM, DM, FB, CB, GK)"),
@@ -407,7 +407,7 @@ def get_metric_rankings(
     limit: int = Query(20, ge=1, le=100, description="Quantidade de atletas no ranking (Top N)"),
 ):
     """
-    Retorna o ranking de líderes para qualquer uma das 141 estatísticas coletadas,
+    Retorna o ranking de líderes para qualquer uma das 142 estatísticas coletadas,
     com suporte a ordenação Por 90' ou Total/Taxa e métricas de referência (benchmarks) por posição.
     """
     try:

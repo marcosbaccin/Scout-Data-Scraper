@@ -49,11 +49,11 @@ try:
         page.goto(URL, wait_until="networkidle")
         page.wait_for_selector(".ex-card", timeout=12000)
 
-        # 1. Explorador: verifica exatamente 141 estatísticas e 12 categorias
+        # 1. Explorador: verifica exatamente 142 estatísticas e 12 categorias
         n_stats = page.locator("#ex-stats .ex-stat-item").count()
         n_cats = page.locator("#ex-stats details.ex-section").count()
         print(f"[UI-Explorador] OK -> {n_cats} categorias, {n_stats} sliders estatísticos")
-        assert n_stats == 141 and n_cats == 12
+        assert n_stats == 142 and n_cats == 12
 
         # 1.1 Valida ausência total de menções a fontes e Ratings no Explorador
         cat_texts = page.locator("#ex-stats details.ex-section summary").all_inner_texts()
@@ -97,8 +97,8 @@ try:
         print(f"[UI-RaioX] Atleta '{dossier_name}' -> {radar_rows} eixos no Radar, {rx_cats} categorias e {rx_stats} estatísticas no Raio-X Completo ({radar_picker_opts} opções no seletor do Radar)")
         assert radar_rows == 8, f"Esperava 8 eixos padrão no Radar, obteve {radar_rows}"
         assert rx_cats == 12, f"Esperava 12 categorias no Raio-X, obteve {rx_cats}"
-        assert rx_stats == 141, f"Esperava todas as 141 estatísticas no Raio-X, obteve {rx_stats}"
-        assert radar_picker_opts == 141, f"Esperava 141 opções no seletor de eixos do Radar, obteve {radar_picker_opts}"
+        assert rx_stats == 142, f"Esperava todas as 142 estatísticas no Raio-X, obteve {rx_stats}"
+        assert radar_picker_opts == 142, f"Esperava 142 opções no seletor de eixos do Radar, obteve {radar_picker_opts}"
 
         # 2.1 Valida que não há menções a fontes no Raio-X e Radar
         radar_opts_texts = page.locator("#dossier-radar-add option").all_inner_texts()
@@ -107,7 +107,7 @@ try:
                 assert forbidden.lower() not in r_opt.lower(), f"Tag proibida encontrada no seletor do radar: {r_opt}"
         print("[UI-RaioX] Seletor de eixos do Radar validado: 100% livre de menções a fontes e ratings!")
 
-        # 3. Fixa uma nova estatística (top_speed) no Radar clicando no botão 🎯 da tabela de 141 estatísticas
+        # 3. Fixa uma nova estatística (top_speed) no Radar clicando no botão 🎯 da tabela de 142 estatísticas
         page.click("#dossier-all-stats button[data-pin-key='top_speed']")
         radar_rows_after_pin = page.locator("#radar-table-body tr").count()
         axis_badge = page.locator("#dossier-radar-axis-count").inner_text()
@@ -119,23 +119,23 @@ try:
         assert page.locator("#radar-table-body tr").count() == 8
         print("[UI-RaioX] Reset para 'Padrão da Função' -> 8 eixos restaurados")
 
-        # 5. Testa filtro "Com Registro (> 0)" e retorno para "Todas (141)"
+        # 5. Testa filtro "Com Registro (> 0)" e retorno para "Todas (142)"
         page.click("#dossier-stat-filter-toggle button[data-filter='nonzero']")
         nonzero_stats = page.locator("#dossier-all-stats tr[data-stat-key]").count()
         print(f"[UI-RaioX] Filtro 'Com Registro (> 0)' -> {nonzero_stats} estatísticas não-zeradas exibidas")
-        assert 0 < nonzero_stats < 141
+        assert 0 < nonzero_stats < 142
         page.click("#dossier-stat-filter-toggle button[data-filter='all']")
-        assert page.locator("#dossier-all-stats tr[data-stat-key]").count() == 141
+        assert page.locator("#dossier-all-stats tr[data-stat-key]").count() == 142
 
-        # 6. Testa busca textual nas 141 estatísticas do Raio-X
+        # 6. Testa busca textual nas 142 estatísticas do Raio-X
         page.fill("#dossier-stat-search", "passes longos")
         filtered_rx = page.locator("#dossier-all-stats tr[data-stat-key]").count()
         print(f"[UI-RaioX] Busca 'passes longos' -> {filtered_rx} estatísticas filtradas")
         assert 1 <= filtered_rx < 20
         page.fill("#dossier-stat-search", "")
-        assert page.locator("#dossier-all-stats tr[data-stat-key]").count() == 141
+        assert page.locator("#dossier-all-stats tr[data-stat-key]").count() == 142
 
-        # 7. Clica em "⚔️ Comparar" no primeiro atleta similar para sobrepor no Radar e na tabela de 141 estatísticas
+        # 7. Clica em "⚔️ Comparar" no primeiro atleta similar para sobrepor no Radar e na tabela de 142 estatísticas
         main_opt_count = page.locator("#dossier-player-select option").count()
         assert 1 <= main_opt_count <= 82, f"Seletor sob demanda deveria limitar DOM options (<=82), obteve {main_opt_count}"
         hero_bio = page.locator("#dossier-hero").inner_text()
@@ -152,22 +152,26 @@ try:
 
         # 7.1 Testa busca sob demanda server-side no seletor principal do Raio-X
         page.click("#dossier-compare-clear")
-        page.fill("#dossier-player-search", "Alisson")
+        second_opt_txt = page.locator("#dossier-player-select option").nth(1).inner_text()
+        target_search = second_opt_txt.split("—")[0].strip()
+        page.fill("#dossier-player-search", target_search)
         page.wait_for_timeout(650)
-        alisson_hero = page.locator("#dossier-hero .dossier-name").inner_text()
-        assert "Alisson" in alisson_hero, f"Busca sob demanda por 'Alisson' não carregou o atleta: {alisson_hero}"
-        print(f"[UI-RaioX] Busca sob demanda server-side ('Alisson') -> carregou '{alisson_hero}'!")
+        searched_hero = page.locator("#dossier-hero .dossier-name").inner_text()
+        assert target_search.lower() in searched_hero.lower(), (
+            f"Busca sob demanda por '{target_search}' não carregou o atleta: {searched_hero}"
+        )
+        print(f"[UI-RaioX] Busca sob demanda server-side ('{target_search}') -> carregou '{searched_hero}'!")
 
-        # 8. Navega para Tab 3: Rankings & Líderes e valida as 141 estatísticas
+        # 8. Navega para Tab 3: Rankings & Líderes e valida as 142 estatísticas
         page.click("button.nav-tab-btn[data-tab='rankings']")
         page.wait_for_selector("#ranking-metric optgroup", state="attached", timeout=8000)
         page.wait_for_selector("#rankings-table-body tr td:nth-child(2)", timeout=8000)
-        assert page.locator("#ranking-metric option").count() == 141
+        assert page.locator("#ranking-metric option").count() == 142
         ranking_opts = page.locator("#ranking-metric option").all_inner_texts()
         for ropt in ranking_opts:
             for forbidden in ["[FBref]", "[WhoScored]", "[SofaScore]", "Rating SofaScore", "Rating WhoScored"]:
                 assert forbidden.lower() not in ropt.lower(), f"Tag proibida encontrada no seletor de ranking: {ropt}"
-        print("[UI-Rankings] 141 estatísticas verificadas no Rankings & Líderes (sem menção a fontes nem ratings)")
+        print("[UI-Rankings] 142 estatísticas verificadas no Rankings & Líderes (sem menção a fontes nem ratings)")
 
         # 8.1 Valida seletor de Nacionalidade no Rankings & Líderes
         rk_nat_opts = page.locator("#ranking-nationality option").count()
@@ -189,7 +193,7 @@ try:
         browser.close()
 
     assert not errors, f"Erros JS detectados: {errors}"
-    print("[UI] ZERO erros de console/JS nas 3 abas (Explorador + Raio-X & Radar 141 Stats + Rankings & Líderes 141 Stats)!")
+    print("[UI] ZERO erros de console/JS nas 3 abas (Explorador + Raio-X & Radar 142 Stats + Rankings & Líderes 142 Stats)!")
 finally:
     proc.terminate()
     proc.wait(timeout=5)

@@ -130,24 +130,50 @@ def clubs_match(t1, t2) -> bool:
     return bool(s1 & s2) and SequenceMatcher(None, c1, c2).ratio() >= 0.72
 
 
-@lru_cache(maxsize=4096)
-def pos_compatible(pos1, pos2) -> bool:
-    """Verifica compatibilidade posicional multilíngue (PT/EN) via papéis táticos e macro-categorias."""
-    if not pos1 or not pos2:
-        return True
-    role1, cat1 = classify_position(str(pos1))
-    role2, cat2 = classify_position(str(pos2))
-    # Goleiro nunca é compatível com jogador de linha
+def _split_positions(pos_str: str) -> List[str]:
+    """Separa múltiplas posições de alto nível (ex.: WhoScored 'Zagueiro (...),Meio Campo (...),Atacante')."""
+    parts: List[str] = []
+    depth = 0
+    buf: List[str] = []
+    for ch in str(pos_str):
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts or [str(pos_str)]
+
+
+def _single_pos_compatible(p1: str, p2: str) -> bool:
+    role1, cat1 = classify_position(p1)
+    role2, cat2 = classify_position(p2)
     if "GK" in (cat1, cat2):
         return cat1 == cat2
-    if cat1 == cat2:
+    if cat1 == cat2 or {role1, role2} == {"FB", "WNG"}:
         return True
-    # Alas / Laterais ofensivos (3-5-2 / 3-4-3) frequentemente alternam entre FB (DEF) e ML/MR/WNG (ATT)
-    if {role1, role2} == {"FB", "WNG"}:
-        return True
-    # Pontas/Meias ofensivos transitam entre MID e ATT; Alas/Volantes transitam entre DEF e MID
     adjacent = {("MID", "ATT"), ("ATT", "MID"), ("DEF", "MID"), ("MID", "DEF")}
     return (cat1, cat2) in adjacent
+
+
+@lru_cache(maxsize=4096)
+def pos_compatible(pos1, pos2) -> bool:
+    """Verifica compatibilidade posicional multilíngue (PT/EN), suportando atletas polivalentes."""
+    if not pos1 or not pos2:
+        return True
+    parts1 = _split_positions(str(pos1))
+    parts2 = _split_positions(str(pos2))
+    return any(_single_pos_compatible(a, b) for a in parts1 for b in parts2)
 
 
 @lru_cache(maxsize=4096)
@@ -263,6 +289,16 @@ def can_allow_naturalized(
     if has_both_dates:
         return bool(b_strong and t_ok and nsim >= 0.85)
     return bool(t_ok and nsim >= 0.95 and len(normalize(rec_name).split()) >= 2)
+
+
+def _fbref_birth_tolerable(rec_birth: Optional[str], other_birth) -> bool:
+    """O FBref ocasionalmente registra data de nascimento imprecisa (+-1 ano civil).
+    Quando a data do registro veio apenas do FBref, tolera diferença de até 1 ano civil
+    se nome único, clube, posição e nacionalidade coincidirem."""
+    dt1, dt2 = _parse_iso_date(rec_birth), _parse_iso_date(other_birth)
+    if not dt1 or not dt2:
+        return True
+    return abs(dt1.year - dt2.year) <= 1
 
 
 def player_clubs_match(rec_team: Optional[str], cand_teams: Iterable[str]) -> bool:
@@ -457,6 +493,7 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
             "pos": s_pos,
             "team": s_team,
             "birth_date": None,
+            "birth_source": None,
             "primary_nat": p_nat,
             "nats": {p_nat} if p_nat else set(),
             "fbref_db_id": None,
@@ -515,6 +552,7 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
                 records[s_id]["fbref_db_id"] = fb_id
                 if fb_birth and fb_birth != "None":
                     records[s_id]["birth_date"] = fb_birth
+                    records[s_id]["birth_source"] = "fbref"
                 records[s_id]["nats"].add(fb_pri_nat)
                 fb_matches += 1
                 break
@@ -573,6 +611,7 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
         records[s_id]["fbref_db_id"] = fb_id
         if fb_birth and fb_birth != "None":
             records[s_id]["birth_date"] = fb_birth
+            records[s_id]["birth_source"] = "fbref"
         if fb_pri_nat:
             records[s_id]["nats"].add(fb_pri_nat)
         fb_matches += 1
@@ -596,14 +635,18 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
                 continue
             if rec["birth_date"] and tm_birth:
                 _, b_strong = dates_compatible(rec["birth_date"], tm_birth)
-                if not b_strong:
+                if not b_strong and not (
+                    rec.get("birth_source") == "fbref"
+                    and _fbref_birth_tolerable(rec["birth_date"], tm_birth)
+                ):
                     continue
             if clubs_match(rec["team"], tm_club):
                 used_sofa_tm.add(s_id)
                 used_tm.add(tm_id)
                 records[s_id]["transfermarkt_id"] = tm_id
-                if not records[s_id]["birth_date"] and tm_birth:
+                if tm_birth and (not records[s_id]["birth_date"] or records[s_id].get("birth_source") == "fbref"):
                     records[s_id]["birth_date"] = tm_birth
+                    records[s_id]["birth_source"] = "tm"
                 if tm_nats:
                     records[s_id]["nats"].update(tm_nats)
                 tm_matches += 1
@@ -620,12 +663,23 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
             if tm_id in used_tm or not pos_compatible(rec["pos"], tm_pos):
                 continue
             b_compat, b_strong = dates_compatible(rec["birth_date"], tm_birth)
-            if not b_compat:
-                continue
             t_ok = clubs_match(rec["team"], tm_club)
+            disjoint_nat = bool(rec_nats and tm_nats and not (rec_nats & tm_nats))
+            if not b_compat:
+                if (
+                    rec.get("birth_source") == "fbref"
+                    and t_ok
+                    and not disjoint_nat
+                    and sofa_name_counts[rec["norm_name"]] == 1
+                    and tm_name_counts[tm_norm] == 1
+                    and _fbref_birth_tolerable(rec["birth_date"], tm_birth)
+                ):
+                    b_compat = True
+                    b_strong = False
+                else:
+                    continue
             if not b_strong and not t_ok and rec["norm_name"] != tm_norm and len(rec["norm_name"]) < 80:
                 continue
-            disjoint_nat = bool(rec_nats and tm_nats and not (rec_nats & tm_nats))
             if disjoint_nat:
                 has_both = bool(_parse_iso_date(rec["birth_date"]) and _parse_iso_date(tm_birth))
                 if not t_ok:
@@ -668,8 +722,9 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
         used_sofa_tm.add(s_id)
         used_tm.add(tm_id)
         records[s_id]["transfermarkt_id"] = tm_id
-        if not records[s_id]["birth_date"] and tm_birth:
+        if tm_birth and (not records[s_id]["birth_date"] or records[s_id].get("birth_source") == "fbref"):
             records[s_id]["birth_date"] = tm_birth
+            records[s_id]["birth_source"] = "tm"
         # Enriquece o conjunto de nacionalidades com a 1ª e 2ª bandeira do Transfermarkt
         if tm_nats:
             records[s_id]["nats"].update(tm_nats)
@@ -731,7 +786,10 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
                 continue
             if rec["birth_date"] and ws_birth:
                 _, b_strong = dates_compatible(rec["birth_date"], ws_birth)
-                if not b_strong:
+                if not b_strong and not (
+                    rec.get("birth_source") == "fbref"
+                    and _fbref_birth_tolerable(rec["birth_date"], ws_birth)
+                ):
                     continue
             if clubs_match(rec["team"], ws_team):
                 used_sofa_ws.add(s_id)
@@ -751,9 +809,21 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
             if ws_id in used_ws or not pos_compatible(rec["pos"], ws_pos):
                 continue
             b_compat, b_strong = dates_compatible(rec["birth_date"], ws_birth)
-            if not b_compat:
-                continue
             t_ok = clubs_match(rec["team"], ws_team)
+            disjoint_nat = bool(rec_nats and ws_nats and not (rec_nats & ws_nats))
+            if not b_compat:
+                if (
+                    rec.get("birth_source") == "fbref"
+                    and t_ok
+                    and not disjoint_nat
+                    and sofa_name_counts[rec["norm_name"]] == 1
+                    and ws_name_counts[ws_norm] <= 1
+                    and _fbref_birth_tolerable(rec["birth_date"], ws_birth)
+                ):
+                    b_compat = True
+                    b_strong = False
+                else:
+                    continue
             if (
                 not b_strong
                 and not t_ok
@@ -762,7 +832,6 @@ def match_players(db_path: Optional[str] = None) -> Dict[str, int]:
                 and len(rec["norm_name"]) < 80
             ):
                 continue
-            disjoint_nat = bool(rec_nats and ws_nats and not (rec_nats & ws_nats))
             if disjoint_nat:
                 has_both = bool(_parse_iso_date(rec["birth_date"]) and _parse_iso_date(ws_birth))
                 if not t_ok:

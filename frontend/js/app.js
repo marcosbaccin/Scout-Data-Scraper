@@ -340,7 +340,7 @@ function populateDossierStaticOptions() {
 
     const catSel = document.getElementById('dossier-cat-filter');
     if (catSel) {
-        catSel.innerHTML = '<option value="">Todas as 12 Categorias (141 estatísticas)</option>' +
+        catSel.innerHTML = '<option value="">Todas as 12 Categorias (142 estatísticas)</option>' +
             schema.categories.map(c => {
                 const n = schema.stats.filter(s => s.category === c.id).length;
                 return `<option value="${escHtml(c.id)}">${escHtml(c.icon)} ${escHtml(c.label)} (${n})</option>`;

@@ -51,7 +51,7 @@ RAW_METRICS = {
     'saves': 'int', 'savesCaught': 'int', 'savesParried': 'int', 'cleanSheet': 'int',
     'goalsConceded': 'int', 'goalsConcededInsideTheBox': 'int', 'goalsConcededOutsideTheBox': 'int',
     'savedShotsFromInsideTheBox': 'int', 'savedShotsFromOutsideTheBox': 'int',
-    'expectedGoalsConceded': 'float', 'goalsPrevented': 'float',
+    'expectedGoalsConceded': 'float', 'expectedGoalsOnTargetConceded': 'float', 'goalsPrevented': 'float',
     'highClaims': 'int', 'punches': 'int', 'runsOut': 'int', 'successfulRunsOut': 'int',
     'crossesNotClaimed': 'int', 'goalKicks': 'int',
     # Tracking físico
@@ -125,6 +125,7 @@ CHARACTERISTIC_NAMES = {
     18: 'Discipline',
     19: 'Penalty saving',
     20: 'Reflexes',
+    21: 'Runs out',
     22: 'High claims',
     23: 'Handling',
     24: 'Long shots saving',

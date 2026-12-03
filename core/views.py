@@ -104,6 +104,7 @@ VIEWS = {
                 WHEN 18 THEN 'Discipline'
                 WHEN 19 THEN 'Penalty saving'
                 WHEN 20 THEN 'Reflexes'
+                WHEN 21 THEN 'Runs out'
                 WHEN 22 THEN 'High claims'
                 WHEN 23 THEN 'Handling'
                 WHEN 24 THEN 'Long shots saving'
@@ -134,7 +135,7 @@ VIEWS = {
                 )                                                               AS pos,
                 COALESCE(sp.current_team, tp.current_club, wp.current_team)     AS current_team,
                 COALESCE(sp.current_league, tp.league_name, wp.league_name)     AS current_league,
-                COALESCE(fp.birth_date, tp.birth_date, wp.birth_date)           AS birth_date,
+                COALESCE(tp.birth_date, wp.birth_date, fp.birth_date)           AS birth_date,
                 COALESCE(sp.nationality, fp.nationality, tp.nationality, wp.nationality) AS nationality,
                 COALESCE(sp.footed, fp.footed)                                  AS footed,
                 COALESCE(sp.height, fp.height, wp.height)                       AS height,

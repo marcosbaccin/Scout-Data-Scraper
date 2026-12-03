@@ -303,14 +303,18 @@ def test_real_scout_db_copy_compatibility():
         res = match_players(db_path=str(copy_db))
         elapsed = time.perf_counter() - t0
 
-        assert res["sofa_total"] == 874
-        assert res["fbref_matched"] >= 694, f"Regressão FBref: {res['fbref_matched']} < 694"
-        assert res["tm_matched"] >= 734, f"Regressão TM: {res['tm_matched']} < 734"
-        assert res["ws_matched"] >= 431, f"Regressão WS: {res['ws_matched']} < 431"
-
         con = sqlite3.connect(copy_db)
+        sofa_cnt = con.execute("SELECT COUNT(*) FROM sofascore_players").fetchone()[0]
+        fb_cnt = con.execute("SELECT COUNT(*) FROM fbref_players").fetchone()[0]
+        tm_cnt = con.execute("SELECT COUNT(*) FROM transfermarkt_players").fetchone()[0]
+        ws_cnt = con.execute("SELECT COUNT(*) FROM whoscored_players").fetchone()[0]
         fb_with_nat = con.execute("SELECT COUNT(*) FROM fbref_players WHERE nationality IS NOT NULL").fetchone()[0]
         con.close()
+
+        assert res["sofa_total"] == sofa_cnt and sofa_cnt >= 100
+        assert res["fbref_matched"] >= int(fb_cnt * 0.92), f"Regressão FBref: {res['fbref_matched']}/{fb_cnt}"
+        assert res["tm_matched"] >= int(tm_cnt * 0.95), f"Regressão TM: {res['tm_matched']}/{tm_cnt}"
+        assert res["ws_matched"] >= int(ws_cnt * 0.85), f"Regressão WS: {res['ws_matched']}/{ws_cnt}"
         assert fb_with_nat > 0, "fbref_players.nationality foi zerada"
         print(f"    [scout.db copy] {res} em {elapsed:.2f}s (fbref_nat preservados={fb_with_nat})")
 

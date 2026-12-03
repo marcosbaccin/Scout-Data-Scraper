@@ -18,7 +18,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import get_session
 from core.leagues import ALL_LEAGUE_CODES, parse_league_arg, resolve_leagues, sofascore_leagues_config
 from core.models import SofascoreCharacteristic, SofascorePlayer, SofascorePlayerPosition, SofascoreStat
-from core.nationalities import normalize_nationality
+from core.nationalities import _PT_NAMES, normalize_nationality
 from core.seasons import normalize_season_label
 from core.settings import SOFASCORE_DATA_DIR
 from core.sofascore_metrics import DERIVED_METRICS, RAW_METRICS, column_name
@@ -81,7 +81,11 @@ def build_sofascore_db(
         seen_players.add(p_id)
 
         chars = p.get('characteristics') or {}
-        nat = normalize_nationality(p.get('nationality_code') or p.get('nationality'))
+        nat = normalize_nationality(p.get('nationality'))
+        if (not nat or nat not in _PT_NAMES) and p.get('nationality_code'):
+            code_nat = normalize_nationality(p.get('nationality_code'))
+            if code_nat in _PT_NAMES or not nat:
+                nat = code_nat
         fields = dict(
             name=p.get('name'), position=p.get('position'),
             current_team=p.get('team'), current_league=p.get('league'),
