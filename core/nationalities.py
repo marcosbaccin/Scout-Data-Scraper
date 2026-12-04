@@ -194,6 +194,8 @@ _COUNTRIES = [
     ("Vietnam", "VN", "VIE", "Vietnã", ("Vietname",)),
     ("Malaysia", "MY", "MAS", "Malásia", ()),
     ("India", "IN", "IND", "Índia", ()),
+    ("Aruba", "AW", "ARU", "Aruba", ()),
+    ("Sao Tome and Principe", "ST", "STP", "São Tomé e Príncipe", ("São Tomé and Príncipe", "São Tomé & Príncipe", "Sao Tome & Principe")),
 ]
 
 
