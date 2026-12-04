@@ -95,6 +95,7 @@ VIEWS = {
                 WHEN 6 THEN 'Passing'
                 WHEN 7 THEN 'Playmaking'
                 WHEN 9 THEN 'Tackling'
+                WHEN 10 THEN 'Ball interception'
                 WHEN 11 THEN 'Consistency'
                 WHEN 13 THEN 'Long balls'
                 WHEN 14 THEN 'Ball control'

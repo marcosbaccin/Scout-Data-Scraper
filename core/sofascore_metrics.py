@@ -116,6 +116,7 @@ CHARACTERISTIC_NAMES = {
     6: 'Passing',
     7: 'Playmaking',
     9: 'Tackling',
+    10: 'Ball interception',
     11: 'Consistency',
     13: 'Long balls',
     14: 'Ball control',

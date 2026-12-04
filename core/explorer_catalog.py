@@ -379,6 +379,7 @@ CHARACTERISTIC_LABELS = {
     "Passing": "Passe",
     "Playmaking": "Criação de jogadas",
     "Tackling": "Desarme",
+    "Ball interception": "Interceptação de bola",
     "Consistency": "Consistência",
     "Long balls": "Bolas longas",
     "Ball control": "Controle de bola",
