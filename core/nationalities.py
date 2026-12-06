@@ -196,6 +196,7 @@ _COUNTRIES = [
     ("India", "IN", "IND", "Índia", ()),
     ("Aruba", "AW", "ARU", "Aruba", ()),
     ("Sao Tome and Principe", "ST", "STP", "São Tomé e Príncipe", ("São Tomé and Príncipe", "São Tomé & Príncipe", "Sao Tome & Principe")),
+    ("Reunion", "RE", "REU", "Reunião", ("Réunion", "Ilha da Reunião")),
 ]
 
 
