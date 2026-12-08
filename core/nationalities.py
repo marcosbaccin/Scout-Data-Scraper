@@ -148,7 +148,7 @@ _COUNTRIES = [
     # Ásia e Oriente Médio adicional
     ("Jordan", "JO", "JOR", "Jordânia", ()),
     ("Syria", "SY", "SYR", "Síria", ()),
-    ("Lebanon", "LB", "LBN", "Líbano", ()),
+    ("Lebanon", "LB", "LBN", "Líbano", ("LIB",)),
     ("Palestine", "PS", "PLE", "Palestina", ()),
     ("Bahrain", "BH", "BHR", "Bahrein", ("Barém",)),
     ("Oman", "OM", "OMA", "Omã", ()),

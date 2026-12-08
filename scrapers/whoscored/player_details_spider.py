@@ -84,7 +84,7 @@ def parse_show_page(driver, url):
         "age": age,
         "birth_date": birth_date,
         "height": height,
-        "nationality": fields.get("Nacionalidade", "Brasil"),
+        "nationality": fields.get("Nacionalidade"),
         "position": fields.get("Posições", ""),
     }
 
@@ -362,6 +362,7 @@ def main(options: ScrapeOptions = None):
 
     driver = Driver(uc=True, headless=True)
     count = len(processed_ids)
+    consecutive_empty = 0
 
     try:
         for idx, p in enumerate(all_players, 1):
@@ -380,6 +381,39 @@ def main(options: ScrapeOptions = None):
 
                 # 2. Página History (Temporadas + Exclusividades Opção 2)
                 season_stats = parse_history_page(driver, history_url, p_id)
+
+                # Proteção contra queda de internet / página em branco:
+                # não grava registro vazio no checkpoint para permitir retomada limpa.
+                page_loaded = bool(
+                    prof.get("name")
+                    or prof.get("current_team")
+                    or prof.get("birth_date")
+                    or prof.get("position")
+                    or season_stats
+                )
+                if not page_loaded:
+                    consecutive_empty += 1
+                    print(
+                        f"    [!] Página vazia/sem conexão para {name} (ID: {p_id}) "
+                        f"({consecutive_empty}/5) — ignorado no checkpoint para retomada."
+                    )
+                    if consecutive_empty >= 5:
+                        print(
+                            "\n[!] 5 páginas vazias seguidas detectadas (possível queda de internet ou bloqueio).\n"
+                            "    Checkpoint preservado! Retome depois rodando o mesmo comando SEM --refresh."
+                        )
+                        save_checkpoint(processed_ids, detailed_players, all_season_stats)
+                        export_data(detailed_players, all_season_stats)
+                        sys.exit(1)
+                    if consecutive_empty == 3:
+                        try:
+                            driver.quit()
+                        except Exception:
+                            pass
+                        driver = Driver(uc=True, headless=True)
+                    continue
+
+                consecutive_empty = 0
 
                 # Nacionalidade: página do jogador; senão, a bandeira do elenco (coletas antigas, só BR, assumem Brasil)
                 fallback_nat = nationality_pt(p.get("nationality_code")) or p.get("nationality") or "Brasil"
