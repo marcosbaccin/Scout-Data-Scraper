@@ -97,7 +97,7 @@ _COUNTRIES = [
     ("Australia", "AU", "AUS", "Austrália", ()),
     ("New Zealand", "NZ", "NZL", "Nova Zelândia", ()),
     ("Saudi Arabia", "SA", "KSA", "Arábia Saudita", ()),
-    ("Iran", "IR", "IRN", "Irã", ()),
+    ("Iran", "IR", "IRN", "Irã", ("Irão",)),
     ("Iraq", "IQ", "IRQ", "Iraque", ()),
     ("Qatar", "QA", "QAT", "Catar", ()),
     ("United Arab Emirates", "AE", "UAE", "Emirados Árabes Unidos", ("UAE",)),
@@ -197,6 +197,8 @@ _COUNTRIES = [
     ("Aruba", "AW", "ARU", "Aruba", ()),
     ("Sao Tome and Principe", "ST", "STP", "São Tomé e Príncipe", ("São Tomé and Príncipe", "São Tomé & Príncipe", "Sao Tome & Principe")),
     ("Reunion", "RE", "REU", "Reunião", ("Réunion", "Ilha da Reunião")),
+    ("Netherlands Antilles", "AN", "ANT", "Antilhas Holandesas", ("Antilhas Neerlandesas",)),
+    ("Anguilla", "AI", "AIA", "Anguilla", ("Anguila",)),
 ]
 
 
