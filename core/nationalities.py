@@ -183,7 +183,7 @@ _COUNTRIES = [
     ("Chad", "TD", "CHA", "Chade", ()),
     ("Rwanda", "RW", "RWA", "Ruanda", ()),
     ("Niger", "NE", "NIG", "Níger", ()),
-    ("Sudan", "SD", "SDN", "Sudão", ()),
+    ("Sudan", "SD", "SDN", "Sudão", ("SUD",)),
     ("South Sudan", "SS", "SSD", "Sudão do Sul", ()),
     ("Ethiopia", "ET", "ETH", "Etiópia", ()),
     ("Somalia", "SO", "SOM", "Somália", ()),
@@ -199,6 +199,8 @@ _COUNTRIES = [
     ("Reunion", "RE", "REU", "Reunião", ("Réunion", "Ilha da Reunião")),
     ("Netherlands Antilles", "AN", "ANT", "Antilhas Holandesas", ("Antilhas Neerlandesas",)),
     ("Anguilla", "AI", "AIA", "Anguilla", ("Anguila",)),
+    ("Yemen", "YE", "YEM", "Iêmen", ("Iémen",)),
+    ("New Caledonia", "NC", "NCL", "Nova Caledônia", ("Neocaledónia", "Nova Caledónia")),
 ]
 
 
