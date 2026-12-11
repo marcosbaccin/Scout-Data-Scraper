@@ -158,7 +158,7 @@ LEAGUES: Dict[str, Dict[str, object]] = {
         },
         "whoscored": {
             "name": "EUA - Major League Soccer",
-            "url": "https://br.whoscored.com/regions/233/tournaments/85/eua-major-league-soccer",
+            "url": "https://br.whoscored.com/regions/233/tournaments/85/seasons/10957/stages/24960/show/eua-major-league-soccer-2026",
         },
     },
     "MEX": {

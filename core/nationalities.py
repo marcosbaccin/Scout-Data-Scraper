@@ -201,6 +201,8 @@ _COUNTRIES = [
     ("Anguilla", "AI", "AIA", "Anguilla", ("Anguila",)),
     ("Yemen", "YE", "YEM", "Iêmen", ("Iémen",)),
     ("New Caledonia", "NC", "NCL", "Nova Caledônia", ("Neocaledónia", "Nova Caledónia")),
+    ("Samoa", "WS", "SAM", "Samoa", ()),
+    ("Cambodia", "KH", "CAM", "Camboja", ()),
 ]
 
 
