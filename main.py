@@ -32,6 +32,14 @@ if hasattr(sys.stdout, 'reconfigure'):
 if hasattr(sys.stderr, 'reconfigure'):
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
+from core.backup import BACKUP_DIR, backup_database, list_backups, restore_database
+from core.leagues import ALL_LEAGUE_CODES, LEAGUES, resolve_leagues
+from core.scrape_options import (
+    ScrapeOptions,
+    add_scrape_arguments,
+    build_cli_args,
+    options_from_namespace,
+)
 from core.reset import (
     get_pipeline_status,
     reset_all_collected_data,
@@ -42,7 +50,8 @@ from core.reset import (
     reset_whoscored_data,
     clean_locks_and_temps,
 )
-from core.settings import BASE_DIR
+from core.seasons import audit_database_seasons, normalize_database_seasons
+from core.settings import BASE_DIR, DB_PATH
 
 
 # Cores ANSI para terminal
@@ -144,9 +153,87 @@ class PipelineOrchestrator:
         print(f"\n{Style.DIM}Dica: Para resetar os dados e recomeçar do zero, use: python main.py reset --force{Style.RESET}\n")
 
     # -------------------------------------------------------------------------
+    # BACKUPS, LIGAS E PADRONIZAÇÃO DE TEMPORADAS
+    # -------------------------------------------------------------------------
+    def _auto_backup(self, tag: str, skip: bool = False) -> Optional[str]:
+        if skip:
+            return None
+        return backup_database(tag=tag, db_path=DB_PATH, backup_dir=BACKUP_DIR, verbose=True)
+
+    def create_backup(self, tag: str = "manual"):
+        print_banner()
+        backup_database(tag=tag, db_path=DB_PATH, backup_dir=BACKUP_DIR, verbose=True)
+
+    def show_backups(self):
+        print_banner()
+        items = list_backups(BACKUP_DIR)
+        print(f"\n{Style.BOLD}💾 BACKUPS DISPONÍVEIS ({BACKUP_DIR}):{Style.RESET}\n")
+        if not items:
+            print("  Nenhum backup encontrado ainda. Use `python main.py backup` para criar um.")
+            return
+        for idx, item in enumerate(items, 1):
+            ts = item["modified_at"].strftime("%Y-%m-%d %H:%M:%S")
+            print(f"  {idx:>2}. {item['filename']:<46} {item['size_formatted']:>9}   ({ts})")
+        print()
+
+    def restore_db(self, backup_file: str, force: bool = False):
+        print_banner()
+        candidate = backup_file if os.path.isabs(backup_file) or os.path.exists(backup_file) else os.path.join(BACKUP_DIR, backup_file)
+        if not os.path.isfile(candidate):
+            print(f"{Style.FAIL}[!] Backup não encontrado: {candidate}{Style.RESET}")
+            return
+        if not force:
+            confirm = input(f"Restaurar '{DB_PATH}' a partir de '{os.path.basename(candidate)}'? [s/N]: ").strip().lower()
+            if confirm not in ("s", "sim", "y", "yes"):
+                print(f"{Style.BLUE}[*] Restauração cancelada.{Style.RESET}")
+                return
+        restore_database(candidate, db_path=DB_PATH, backup_dir=BACKUP_DIR, verbose=True)
+
+    def show_leagues(self):
+        print_banner()
+        print(f"\n{Style.BOLD}🌍 LIGAS MONITORADAS ({len(ALL_LEAGUE_CODES)} ligas):{Style.RESET}\n")
+        for code in ALL_LEAGUE_CODES:
+            info = LEAGUES[code]
+            print(f"  - {Style.CYAN}{code}{Style.RESET} : {info['name']:<22} ({info['country_pt']})")
+        print()
+
+    def normalize_seasons(self, dry_run: bool = False, skip_backup: bool = False):
+        print_banner()
+        if not os.path.exists(DB_PATH):
+            print(f"{Style.WARNING}[!] Banco '{DB_PATH}' não encontrado.{Style.RESET}")
+            return
+        report = audit_database_seasons(DB_PATH)
+        total_non_canon = sum(v["non_canonical_rows"] for v in report.values())
+        print(f"\n{Style.BOLD}🗓️ AUDITORIA DE PADRONIZAÇÃO DE TEMPORADAS (formato canônico: YY/YY ou YYYY):{Style.RESET}\n")
+        for table, info in report.items():
+            nc = info["non_canonical_rows"]
+            color = Style.GREEN if nc == 0 else Style.WARNING
+            print(f"  - {table:<30}: {info['total_rows']:>6} linhas | {color}{nc} fora do padrão{Style.RESET}")
+            for sample in info["non_canonical_samples"][:5]:
+                print(f"      ex.: '{sample['raw']}' -> '{sample['canonical']}' ({sample['count']} linhas)")
+            if len(info["non_canonical_samples"]) > 5:
+                print(f"      ... (+{len(info['non_canonical_samples']) - 5} variações)")
+
+        if total_non_canon == 0:
+            print(f"\n{Style.GREEN}[✓] Todas as temporadas no scout.db já estão no formato canônico!{Style.RESET}\n")
+            return
+
+        if dry_run:
+            print(f"\n{Style.BLUE}[*] Modo --dry-run: nenhuma alteração gravada ({total_non_canon} linhas seriam padronizadas).{Style.RESET}\n")
+            return
+
+        self._auto_backup("pre-normalize-seasons", skip=skip_backup)
+        res = normalize_database_seasons(DB_PATH, dry_run=False)
+        print(f"\n{Style.GREEN}[✓] Padronização concluída no scout.db:{Style.RESET}")
+        for table, counts in res.items():
+            if counts["updated"] or counts["deduped"]:
+                print(f"  - {table:<30}: {counts['updated']} atualizadas, {counts['deduped']} duplicatas removidas")
+        print()
+
+    # -------------------------------------------------------------------------
     # COMANDOS DE HIGIENIZAÇÃO (RESET)
     # -------------------------------------------------------------------------
-    def reset(self, force: bool = False, db_only: bool = False, scrapers_only: bool = False):
+    def reset(self, force: bool = False, db_only: bool = False, scrapers_only: bool = False, skip_backup: bool = False):
         print_banner()
         if not force:
             print(f"{Style.WARNING}{Style.BOLD}ATENÇÃO:{Style.RESET} Esta ação irá apagar dados locais coletados.")
@@ -154,6 +241,9 @@ class PipelineOrchestrator:
             if confirm not in ['s', 'sim', 'y', 'yes']:
                 print(f"{Style.BLUE}[*] Operação de reset cancelada pelo usuário.{Style.RESET}")
                 return
+
+        if not scrapers_only:
+            self._auto_backup("pre-reset", skip=skip_backup)
 
         if db_only:
             reset_database()
@@ -169,61 +259,75 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # SCRAPING POR FONTE
     # -------------------------------------------------------------------------
-    def scrape_sofascore(self) -> bool:
+    def scrape_sofascore(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: SOFASCORE (FONTE PRIMÁRIA) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/sofascore/team_spider.py", "SofaScore: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/sofascore/player_spider.py", "SofaScore: Extração de Jogadores Brasileiros nos Clubes"),
+            ("scrapers/sofascore/team_spider.py", "SofaScore: Mapeamento de Clubes"),
+            ("scrapers/sofascore/player_spider.py", "SofaScore: Extração de Elencos nos Clubes"),
             ("scrapers/sofascore/stats_spider.py", "SofaScore: Extração de Estatísticas e Características"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_fbref(self) -> bool:
+    def scrape_fbref(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: FBREF (MÉTRICAS EXCLUSIVAS) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
             ("scrapers/fbref/league_spider.py", "FBref: Mapeamento de Ligas e Clubes"),
-            ("scrapers/fbref/player_spider.py", "FBref: Extração de Jogadores Brasileiros e Tabelas Exclusivas"),
+            ("scrapers/fbref/player_spider.py", "FBref: Extração de Jogadores e Tabelas Exclusivas"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_transfermarkt(self) -> bool:
-        print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: TRANSFERMARKT (VALOR DE MERCADO & DUPLA NACIONALIDADE) ==={Style.RESET}")
+    def scrape_transfermarkt(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
+        print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: TRANSFERMARKT (VALOR DE MERCADO & NACIONALIDADE) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/transfermarkt/teams_spider.py", "Transfermarkt: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/transfermarkt/players_spider.py", "Transfermarkt: Extração de Brasileiros (Filtro 1ª Bandeira) & Valuation"),
+            ("scrapers/transfermarkt/teams_spider.py", "Transfermarkt: Mapeamento de Clubes"),
+            ("scrapers/transfermarkt/players_spider.py", "Transfermarkt: Extração de Elencos & Valuation"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_whoscored(self) -> bool:
+    def scrape_whoscored(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
+        cli_args = build_cli_args(opts)
         print(f"\n{Style.HEADER}{Style.BOLD}=== INICIANDO COLETA: WHOSCORED (ESTILOS & CARACTERÍSTICAS TÁTICAS) ==={Style.RESET}")
+        print(f"{Style.CYAN}    {opts.describe()}{Style.RESET}")
         steps = [
-            ("scrapers/whoscored/teams_spider.py", "WhoScored: Mapeamento de Clubes nas 11 Ligas"),
-            ("scrapers/whoscored/club_and_players_spider.py", "WhoScored: Características dos Clubes & Identificação de Brasileiros"),
+            ("scrapers/whoscored/teams_spider.py", "WhoScored: Mapeamento de Clubes"),
+            ("scrapers/whoscored/club_and_players_spider.py", "WhoScored: Características dos Clubes & Elencos"),
             ("scrapers/whoscored/player_details_spider.py", "WhoScored: Perfis Detalhados, Características & Histórico Opção 2"),
         ]
         for script, title in steps:
-            if not self.run_step(script, title=title):
+            if not self.run_step(script, args=cli_args, title=title):
                 return False
         return True
 
-    def scrape_all(self) -> bool:
+    def scrape_all(self, options: Optional[ScrapeOptions] = None) -> bool:
+        opts = options or ScrapeOptions()
         print_banner()
         print(f"{Style.BOLD}Iniciando Scraping Global das 4 Fontes de Dados...{Style.RESET}")
+        print(f"{Style.CYAN}  {opts.describe()}{Style.RESET}")
         start = time.time()
         ok = (
-            self.scrape_sofascore() and
-            self.scrape_fbref() and
-            self.scrape_transfermarkt() and
-            self.scrape_whoscored()
+            self.scrape_sofascore(options=opts) and
+            self.scrape_fbref(options=opts) and
+            self.scrape_transfermarkt(options=opts) and
+            self.scrape_whoscored(options=opts)
         )
         elapsed = time.time() - start
         if ok:
@@ -235,7 +339,12 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # CARGA NO BANCO DE DADOS (LOADERS)
     # -------------------------------------------------------------------------
-    def load_source(self, source: str) -> bool:
+    def load_source(
+        self,
+        source: str,
+        skip_backup: bool = False,
+        leagues: Optional[Sequence[str]] = None,
+    ) -> bool:
         loaders = {
             "sofascore": ("load_sofascore.py", "Carga ETL: SofaScore -> scout.db"),
             "fbref": ("load_fbref.py", "Carga ETL: FBref -> scout.db"),
@@ -246,14 +355,24 @@ class PipelineOrchestrator:
             print(f"{Style.FAIL}[!] Fonte de carga inválida: {source}{Style.RESET}")
             return False
 
+        self._auto_backup(f"pre-load-{source}", skip=skip_backup)
         script, title = loaders[source]
-        return self.run_step(script, title=title)
+        extra_args = None
+        if leagues is not None:
+            league_val = "all" if set(leagues) == set(ALL_LEAGUE_CODES) else ",".join(leagues)
+            extra_args = ["--league", league_val]
+        return self.run_step(script, args=extra_args, title=title)
 
-    def load_all(self) -> bool:
+    def load_all(
+        self,
+        skip_backup: bool = False,
+        leagues: Optional[Sequence[str]] = None,
+    ) -> bool:
         print_banner()
         print(f"{Style.BOLD}Iniciando Carga ETL das 4 Fontes no Banco de Dados...{Style.RESET}")
+        self._auto_backup("pre-load-all", skip=skip_backup)
         for src in ["sofascore", "fbref", "transfermarkt", "whoscored"]:
-            if not self.load_source(src):
+            if not self.load_source(src, skip_backup=True, leagues=leagues):
                 return False
         print(f"\n{Style.GREEN}{Style.BOLD}[✓] Todas as 4 fontes foram carregadas com sucesso no scout.db!{Style.RESET}")
         return True
@@ -261,31 +380,55 @@ class PipelineOrchestrator:
     # -------------------------------------------------------------------------
     # RESOLUÇÃO DE IDENTIDADES (MATCHING)
     # -------------------------------------------------------------------------
-    def match(self) -> bool:
+    def match(self, skip_backup: bool = False) -> bool:
         print_banner()
         print(f"{Style.BOLD}Iniciando Algoritmo de Reconciliação e Resolução de Entidades...{Style.RESET}")
+        self._auto_backup("pre-match", skip=skip_backup)
         return self.run_step("match_ids.py", title="Resolução de Identidades (player_mapping)")
 
     # -------------------------------------------------------------------------
     # PIPELINE END-TO-END (RUN ALL)
     # -------------------------------------------------------------------------
-    def run_all(self, reset_first: bool = False, force: bool = False) -> bool:
+    def run_all(
+        self,
+        reset_first: bool = False,
+        force: bool = False,
+        skip_backup: bool = False,
+        options: Optional[ScrapeOptions] = None,
+    ) -> bool:
+        opts = options or ScrapeOptions()
         print_banner()
-        print(f"{Style.BOLD}🚀 EXECUTANDO PIPELINE END-TO-END COMPLETO{Style.RESET}\n")
+        print(f"{Style.BOLD}🚀 EXECUTANDO PIPELINE END-TO-END COMPLETO{Style.RESET}")
+        print(f"{Style.CYAN}   {opts.describe()}{Style.RESET}\n")
+
+        if reset_first and not opts.all_leagues:
+            print(
+                f"{Style.WARNING}[!] ATENÇÃO: `--reset` apaga TODAS as ligas e o scout.db inteiro.\n"
+                f"    Para atualizar apenas {', '.join(opts.leagues)} sem perder as outras ligas,\n"
+                f"    use `--refresh` SEM `--reset`.{Style.RESET}"
+            )
+            if not force:
+                confirm = input("Deseja prosseguir com o reset total mesmo assim? [s/N]: ").strip().lower()
+                if confirm not in ("s", "sim", "y", "yes"):
+                    print(f"{Style.BLUE}[*] Execução cancelada pelo usuário.{Style.RESET}")
+                    return False
+
+        # Backup único de segurança no início da execução do pipeline
+        self._auto_backup("pre-run-all", skip=skip_backup)
 
         if reset_first:
-            self.reset(force=force)
+            self.reset(force=force, skip_backup=True)
 
         # 1. Scraping das 4 fontes
-        if not self.scrape_all():
+        if not self.scrape_all(options=opts):
             return False
 
-        # 2. Carga no banco
-        if not self.load_all():
+        # 2. Carga no banco (incremental pelas ligas selecionadas)
+        if not self.load_all(skip_backup=True, leagues=opts.leagues):
             return False
 
         # 3. Cruzamento
-        if not self.match():
+        if not self.match(skip_backup=True):
             return False
 
         # 4. Status final
@@ -335,6 +478,25 @@ def main():
     parser_reset.add_argument("--force", action="store_true", help="Não solicita confirmação interativa")
     parser_reset.add_argument("--db-only", action="store_true", help="Limpa apenas o banco de dados scout.db")
     parser_reset.add_argument("--scrapers-only", action="store_true", help="Limpa apenas os arquivos dos scrapers")
+    parser_reset.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio do scout.db")
+
+    # backup / backups / restore
+    parser_backup = subparsers.add_parser("backup", help="Cria um backup consistente do scout.db em backups/")
+    parser_backup.add_argument("--tag", default="manual", help="Rótulo descritivo no nome do backup")
+
+    subparsers.add_parser("backups", help="Lista os backups disponíveis em backups/")
+
+    parser_restore = subparsers.add_parser("restore", help="Restaura o scout.db a partir de um backup")
+    parser_restore.add_argument("file", help="Nome do arquivo em backups/ ou caminho completo do backup")
+    parser_restore.add_argument("--force", action="store_true", help="Restaura sem solicitar confirmação")
+
+    # leagues
+    subparsers.add_parser("leagues", help="Lista as 11 ligas monitoradas e seus códigos canônicos")
+
+    # normalize-seasons
+    parser_norm = subparsers.add_parser("normalize-seasons", help="Audita e padroniza o formato de temporada no scout.db")
+    parser_norm.add_argument("--dry-run", action="store_true", help="Apenas exibe a auditoria sem alterar o banco")
+    parser_norm.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
 
     # scrape
     parser_scrape = subparsers.add_parser("scrape", help="Executa a coleta de dados de uma ou todas as fontes")
@@ -343,6 +505,7 @@ def main():
         choices=["all", "sofascore", "fbref", "transfermarkt", "whoscored"],
         help="Fonte alvo a ser coletada"
     )
+    add_scrape_arguments(parser_scrape)
 
     # load
     parser_load = subparsers.add_parser("load", help="Carrega os dados coletados no banco de dados scout.db")
@@ -351,14 +514,23 @@ def main():
         choices=["all", "sofascore", "fbref", "transfermarkt", "whoscored"],
         help="Fonte de dados para carga no banco"
     )
+    parser_load.add_argument(
+        "--league",
+        default="all",
+        help="Liga(s) a carregar separadas por vírgula (ex.: ING,ESP). Padrão: all.",
+    )
+    parser_load.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
 
     # match
-    subparsers.add_parser("match", help="Executa o algoritmo de resolução e cruzamento de identidades")
+    parser_match = subparsers.add_parser("match", help="Executa o algoritmo de resolução e cruzamento de identidades")
+    parser_match.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
 
     # run-all
     parser_run_all = subparsers.add_parser("run-all", help="Executa todo o pipeline de ponta a ponta")
     parser_run_all.add_argument("--reset", action="store_true", help="Executa a limpeza prévia antes da coleta")
     parser_run_all.add_argument("--force", action="store_true", help="Força a execução sem confirmações interativas")
+    parser_run_all.add_argument("--no-backup", action="store_true", help="Ignora o backup automático prévio")
+    add_scrape_arguments(parser_run_all)
 
     # api
     parser_api = subparsers.add_parser("api", help="Inicia o servidor FastAPI local")
@@ -375,30 +547,55 @@ def main():
     args = parser.parse_args()
     orchestrator = PipelineOrchestrator()
 
+    scrape_opts = None
+    load_leagues = None
+    if args.command in ("scrape", "run-all"):
+        try:
+            scrape_opts = options_from_namespace(args)
+        except ValueError as exc:
+            print(f"{Style.FAIL}[!] Erro nos parâmetros de coleta: {exc}{Style.RESET}")
+            sys.exit(2)
+    elif args.command == "load":
+        try:
+            load_leagues = resolve_leagues(args.league)
+        except ValueError as exc:
+            print(f"{Style.FAIL}[!] Erro no parâmetro --league: {exc}{Style.RESET}")
+            sys.exit(2)
+
     if not args.command or args.command == "status":
         orchestrator.show_status()
+    elif args.command == "backup":
+        orchestrator.create_backup(tag=args.tag)
+    elif args.command == "backups":
+        orchestrator.show_backups()
+    elif args.command == "restore":
+        orchestrator.restore_db(args.file, force=args.force)
+    elif args.command == "leagues":
+        orchestrator.show_leagues()
+    elif args.command == "normalize-seasons":
+        orchestrator.normalize_seasons(dry_run=args.dry_run, skip_backup=args.no_backup)
     elif args.command == "reset":
-        orchestrator.reset(force=args.force, db_only=args.db_only, scrapers_only=args.scrapers_only)
+        orchestrator.reset(force=args.force, db_only=args.db_only, scrapers_only=args.scrapers_only, skip_backup=args.no_backup)
     elif args.command == "scrape":
         if args.source == "all":
-            orchestrator.scrape_all()
+            orchestrator.scrape_all(options=scrape_opts)
         elif args.source == "sofascore":
-            orchestrator.scrape_sofascore()
+            orchestrator.scrape_sofascore(options=scrape_opts)
         elif args.source == "fbref":
-            orchestrator.scrape_fbref()
+            orchestrator.scrape_fbref(options=scrape_opts)
         elif args.source == "transfermarkt":
-            orchestrator.scrape_transfermarkt()
+            orchestrator.scrape_transfermarkt(options=scrape_opts)
         elif args.source == "whoscored":
-            orchestrator.scrape_whoscored()
+            orchestrator.scrape_whoscored(options=scrape_opts)
     elif args.command == "load":
         if args.source == "all":
-            orchestrator.load_all()
+            orchestrator.load_all(skip_backup=args.no_backup, leagues=load_leagues)
         else:
-            orchestrator.load_source(args.source)
+            orchestrator.load_source(args.source, skip_backup=args.no_backup, leagues=load_leagues)
     elif args.command == "match":
-        orchestrator.match()
+        orchestrator.match(skip_backup=args.no_backup)
     elif args.command == "run-all":
-        orchestrator.run_all(reset_first=args.reset, force=args.force)
+        orchestrator.run_all(reset_first=args.reset, force=args.force, skip_backup=args.no_backup, options=scrape_opts)
     elif args.command == "api":
         orchestrator.start_api(host=args.host, port=args.port, reload=not args.no_reload)
     elif args.command == "dashboard":

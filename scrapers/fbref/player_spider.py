@@ -1,5 +1,6 @@
 import csv
 import json
+import sys
 import time
 import os
 import re
@@ -8,9 +9,17 @@ from bs4 import BeautifulSoup, Comment
 from seleniumbase import Driver
 from io import StringIO
 
+# Permite importar o pacote core ao rodar o script a partir da raiz do projeto
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.leagues import fbref_countries
+from core.nationalities import is_brazil, normalize_nationality
+from core.scrape_options import ScrapeOptions, keep_player, parse_scrape_options, scope_satisfies
+
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "data")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 TEAMS_CKPT_FILE = os.path.join(OUTPUT_DIR, "scraped_teams_ckpt.json")
+# Marca o início de um ciclo de atualização (--refresh): jogadores coletados antes disso são considerados defasados
+REFRESH_EPOCH_FILE = os.path.join(OUTPUT_DIR, "refresh_epoch.json")
 
 TARGET_TABLES = ['stats_playing_time', 'stats_keeper']
 
@@ -35,6 +44,55 @@ def load_teams():
         return list(csv.DictReader(f))
 
 
+def select_teams(teams, countries):
+    """Clubes cujas ligas foram selecionadas (a coluna `country` vem como 'eng ENG')."""
+    return [t for t in teams if any(c in (t.get('country') or '') for c in countries)]
+
+
+def load_ckpt():
+    """Checkpoint de clubes concluídos: {url: escopo}. Formato antigo (lista) = coleta só de brasileiros."""
+    if not os.path.exists(TEAMS_CKPT_FILE):
+        return {}
+    try:
+        with open(TEAMS_CKPT_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    if isinstance(raw, list):
+        return {url: 'BR' for url in raw}
+    return dict(raw.get('teams', {})) if isinstance(raw, dict) else {}
+
+
+def save_ckpt(done):
+    with open(TEAMS_CKPT_FILE, "w", encoding="utf-8") as f:
+        json.dump({"teams": done}, f, ensure_ascii=False)
+
+
+def read_refresh_epoch():
+    if not os.path.exists(REFRESH_EPOCH_FILE):
+        return None
+    try:
+        with open(REFRESH_EPOCH_FILE, "r", encoding="utf-8") as f:
+            return float(json.load(f).get("epoch"))
+    except Exception:
+        return None
+
+
+def start_refresh_epoch():
+    epoch = time.time()
+    with open(REFRESH_EPOCH_FILE, "w", encoding="utf-8") as f:
+        json.dump({"epoch": epoch}, f)
+    return epoch
+
+
+def player_is_fresh(player_dir, epoch):
+    """Jogador já coletado (e, se houver ciclo de atualização, coletado depois do início dele)."""
+    info_file = os.path.join(player_dir, 'info.txt')
+    if not os.path.exists(info_file):
+        return False
+    return epoch is None or os.path.getmtime(info_file) >= epoch
+
+
 def safe_uc_open(driver, url, reconnect_time=3.2):
     """Abre URL no FBref com detecção automática de rate-limit (429) e Cloudflare."""
     driver.uc_open_with_reconnect(url, reconnect_time=reconnect_time)
@@ -56,7 +114,7 @@ def safe_uc_open(driver, url, reconnect_time=3.2):
     return html
 
 
-def extract_player_urls_from_team(driver, team_url):
+def extract_player_urls_from_team(driver, team_url, nationality='BR'):
     print(f"\n[*] Mapeando elenco: {team_url}", flush=True)
     time.sleep(1.5)
     html = safe_uc_open(driver, team_url, reconnect_time=3.2)
@@ -73,9 +131,13 @@ def extract_player_urls_from_team(driver, team_url):
         return [], True
 
     for row in tbody.find_all('tr'):
-        # Filtra apenas jogadores com nacionalidade BRA
+        # Célula de nacionalidade do elenco (ex.: 'br BRA'); o código FIFA é o último token
         nation_cell = row.find('td', {'data-stat': 'nationality'})
-        if not nation_cell or 'BRA' not in nation_cell.text.upper():
+        nation_tokens = nation_cell.text.strip().split() if nation_cell else []
+        nation_code = nation_tokens[-1].upper() if nation_tokens else None
+
+        # Modo 'BR' (padrão): somente brasileiros. Modo 'all': todo o elenco.
+        if nationality == 'BR' and (not nation_code or not is_brazil(nation_code)):
             continue
 
         player_cell = row.find('th', {'data-stat': 'player'}) or row.find('td', {'data-stat': 'player'})
@@ -94,7 +156,8 @@ def extract_player_urls_from_team(driver, team_url):
                     'name': link_tag.text.strip(),
                     'id': player_id,
                     'url_all_comps': all_comps_url,
-                    'url_base': base_url
+                    'url_base': base_url,
+                    'nationality_code': nation_code,
                 })
 
     return player_urls, True
@@ -152,7 +215,9 @@ def scrape_player_data(driver, player, target_teams_list):
     meta = soup.find('div', id='meta')
     player['birth_date'] = "None"
     player['position'] = "None"
-    player['nationality'] = "Brazil"  # Elenco já filtrado por BRA; fallback quando 'Citizenship' não existe na página
+    # Fallback quando 'Citizenship' não existe na página: usa a nacionalidade da célula do elenco
+    # (coletas antigas, só de brasileiros, não traziam o código -> assume Brasil)
+    player['nationality'] = normalize_nationality(player.get('nationality_code')) or "Brazil"
     player['footed'] = "None"
     player['height'] = "None"
     player['weight'] = "None"
@@ -265,6 +330,8 @@ def save_player_data(player_info, scraped_tables):
         f.write(f"Footed: {player_info.get('footed', 'None')}\n")
         f.write(f"Height: {player_info.get('height', 'None')}\n")
         f.write(f"Weight: {player_info.get('weight', 'None')}\n")
+        f.write(f"Country: {player_info.get('team_country', 'None')}\n")
+        f.write(f"Club: {player_info.get('club_name', 'None')}\n")
 
     for table_name, df in scraped_tables.items():
         df_clean = df[df['Season'] != 'Total'] if 'Season' in df.columns else df
@@ -284,19 +351,32 @@ def init_fbref_driver():
     return drv
 
 
-def run_pipeline():
-    teams = load_teams()
-    if not teams:
+def run_pipeline(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+    all_teams = load_teams()
+    if not all_teams:
         return
 
-    scraped_teams = set()
-    if os.path.exists(TEAMS_CKPT_FILE):
-        try:
-            with open(TEAMS_CKPT_FILE, "r", encoding="utf-8") as f:
-                scraped_teams = set(json.load(f))
-            print(f"[*] Retomando checkpoint FBref com {len(scraped_teams)} clubes já concluídos.")
-        except Exception:
-            scraped_teams = set()
+    countries = fbref_countries(options.leagues)
+    teams = select_teams(all_teams, countries)
+    if not teams:
+        print(f"[!] Nenhum clube das ligas selecionadas em teams_to_scrape.csv. "
+              f"Rode `scrape fbref --league ...` (league_spider) antes. {options.describe()}")
+        return
+    print(f"[*] {options.describe()} | {len(teams)} clubes selecionados.")
+
+    scraped_teams = load_ckpt()
+    if scraped_teams:
+        print(f"[*] Retomando checkpoint FBref com {len(scraped_teams)} clubes já concluídos.")
+
+    if options.refresh:
+        for t in teams:
+            scraped_teams.pop(t['url'], None)
+        save_ckpt(scraped_teams)
+        epoch = start_refresh_epoch()
+        print("[*] --refresh: clubes das ligas selecionadas serão recoletados (jogadores defasados incluídos).")
+    else:
+        epoch = read_refresh_epoch()
 
     driver = init_fbref_driver()
 
@@ -304,12 +384,12 @@ def run_pipeline():
         for idx, team in enumerate(teams, 1):
             t_url = team['url']
             t_name = team['team']
-            if t_url in scraped_teams:
+            if t_url in scraped_teams and scope_satisfies(scraped_teams[t_url], options.nationality):
                 continue
 
             print(f"\n[{idx}/{len(teams)}] Clube: {t_name}", flush=True)
             try:
-                players, team_ok = extract_player_urls_from_team(driver, t_url)
+                players, team_ok = extract_player_urls_from_team(driver, t_url, options.nationality)
             except Exception as e:
                 print(f"    [!] Erro de sessão ao abrir {t_name} ({e}). Reiniciando navegador...")
                 try:
@@ -318,7 +398,7 @@ def run_pipeline():
                     pass
                 driver = init_fbref_driver()
                 try:
-                    players, team_ok = extract_player_urls_from_team(driver, t_url)
+                    players, team_ok = extract_player_urls_from_team(driver, t_url, options.nationality)
                 except Exception as e2:
                     print(f"    [!] Falha ao processar clube {t_name}: {e2}")
                     continue
@@ -328,23 +408,25 @@ def run_pipeline():
                 continue
 
             if not players:
-                print(f"    [-] Nenhum brasileiro no elenco do {t_name}.")
-                scraped_teams.add(t_url)
-                with open(TEAMS_CKPT_FILE, "w", encoding="utf-8") as f:
-                    json.dump(list(scraped_teams), f)
+                print(f"    [-] Nenhum atleta elegível no elenco do {t_name}.")
+                scraped_teams[t_url] = options.nationality
+                save_ckpt(scraped_teams)
                 continue
 
-            print(f"    [+] {len(players)} brasileiros encontrados no elenco do {t_name}.")
+            print(f"    [+] {len(players)} atletas encontrados no elenco do {t_name}.")
 
             all_players_done = True
             for player in players:
                 player_dir = os.path.join(OUTPUT_DIR, player['id'])
-                if os.path.exists(os.path.join(player_dir, 'info.txt')):
+                if player_is_fresh(player_dir, epoch):
                     print(f"    [>] Pulando {player['name']} - Já coletado.")
                     continue
 
                 try:
-                    scraped_tables = scrape_player_data(driver, player, teams)
+                    player['team_country'] = team.get('country', 'None')
+                    player['club_name'] = t_name or 'None'
+                    # `all_teams` (todas as ligas) valida o clube atual: transferência entre ligas monitoradas é válida
+                    scraped_tables = scrape_player_data(driver, player, all_teams)
                     if scraped_tables:
                         save_player_data(player, scraped_tables)
                         print(f"    [+] Dados salvos com sucesso.")
@@ -358,9 +440,8 @@ def run_pipeline():
                     driver = init_fbref_driver()
 
             if all_players_done:
-                scraped_teams.add(t_url)
-                with open(TEAMS_CKPT_FILE, "w", encoding="utf-8") as f:
-                    json.dump(list(scraped_teams), f)
+                scraped_teams[t_url] = options.nationality
+                save_ckpt(scraped_teams)
 
     finally:
         print("\n[*] Fechando navegador...")

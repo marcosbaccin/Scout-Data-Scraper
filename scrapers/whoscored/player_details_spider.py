@@ -24,6 +24,10 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from seleniumbase import Driver
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.nationalities import is_brazil, nationality_pt
+from core.scrape_options import ScrapeOptions, parse_scrape_options
+
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(CURRENT_DIR, "data")
 INPUT_PLAYERS_JSON = os.path.join(DATA_DIR, "brazilian_players.json")
@@ -80,7 +84,7 @@ def parse_show_page(driver, url):
         "age": age,
         "birth_date": birth_date,
         "height": height,
-        "nationality": fields.get("Nacionalidade", "Brasil"),
+        "nationality": fields.get("Nacionalidade"),
         "position": fields.get("Posições", ""),
     }
 
@@ -282,7 +286,7 @@ def export_data(detailed_players: list, season_stats: list):
         "league_code", "league_name"
     ]
     with open(PLAYERS_DETAILED_CSV, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames_p)
+        writer = csv.DictWriter(f, fieldnames=fieldnames_p, extrasaction="ignore")
         writer.writeheader()
         for p in detailed_players:
             row = dict(p)
@@ -301,13 +305,15 @@ def export_data(detailed_players: list, season_stats: list):
         "dispossessed_per_game", "unsuccessful_touches_per_game"
     ]
     with open(SEASON_STATS_CSV, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames_s)
+        writer = csv.DictWriter(f, fieldnames=fieldnames_s, extrasaction="ignore")
         writer.writeheader()
         for s in season_stats:
             writer.writerow(s)
 
 
-def main():
+def main(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+
     if not os.path.exists(INPUT_PLAYERS_JSON):
         print(f"[!] Erro: Arquivo {INPUT_PLAYERS_JSON} não encontrado!")
         sys.exit(1)
@@ -315,16 +321,21 @@ def main():
     with open(INPUT_PLAYERS_JSON, "r", encoding="utf-8") as f:
         raw_players = json.load(f)
 
-    # Garante lista única de jogadores por whoscored_player_id
+    # Garante lista única de jogadores por whoscored_player_id (apenas ligas e nacionalidade selecionadas)
     players_by_id = {}
     for p in raw_players:
         pid = p.get("whoscored_player_id")
-        if pid and pid not in players_by_id:
-            players_by_id[pid] = p
+        if not pid or pid in players_by_id:
+            continue
+        if p.get("league_code") not in options.leagues:
+            continue
+        if options.br_only and not is_brazil(p.get("nationality_code") or p.get("nationality") or "BR"):
+            continue
+        players_by_id[pid] = p
 
     all_players = list(players_by_id.values())
     total = len(all_players)
-    print(f"[*] Total de {total} jogadores brasileiros únicos carregados para coleta detalhada.")
+    print(f"[*] Total de {total} jogadores únicos carregados para coleta detalhada. {options.describe()}")
 
     # Carrega checkpoint se existir
     processed_ids = set()
@@ -342,8 +353,16 @@ def main():
         except Exception as e:
             print(f"[!] Erro ao ler checkpoint: {e}")
 
+    if options.refresh:
+        refresh_ids = set(players_by_id.keys())
+        processed_ids -= refresh_ids
+        detailed_players = [p for p in detailed_players if p.get("whoscored_player_id") not in refresh_ids]
+        all_season_stats = [s for s in all_season_stats if s.get("player_id") not in refresh_ids]
+        print(f"[*] --refresh: {len(refresh_ids)} atletas das ligas selecionadas serão recoletados.")
+
     driver = Driver(uc=True, headless=True)
     count = len(processed_ids)
+    consecutive_empty = 0
 
     try:
         for idx, p in enumerate(all_players, 1):
@@ -363,6 +382,41 @@ def main():
                 # 2. Página History (Temporadas + Exclusividades Opção 2)
                 season_stats = parse_history_page(driver, history_url, p_id)
 
+                # Proteção contra queda de internet / página em branco:
+                # não grava registro vazio no checkpoint para permitir retomada limpa.
+                page_loaded = bool(
+                    prof.get("name")
+                    or prof.get("current_team")
+                    or prof.get("birth_date")
+                    or prof.get("position")
+                    or season_stats
+                )
+                if not page_loaded:
+                    consecutive_empty += 1
+                    print(
+                        f"    [!] Página vazia/sem conexão para {name} (ID: {p_id}) "
+                        f"({consecutive_empty}/5) — ignorado no checkpoint para retomada."
+                    )
+                    if consecutive_empty >= 5:
+                        print(
+                            "\n[!] 5 páginas vazias seguidas detectadas (possível queda de internet ou bloqueio).\n"
+                            "    Checkpoint preservado! Retome depois rodando o mesmo comando SEM --refresh."
+                        )
+                        save_checkpoint(processed_ids, detailed_players, all_season_stats)
+                        export_data(detailed_players, all_season_stats)
+                        sys.exit(1)
+                    if consecutive_empty == 3:
+                        try:
+                            driver.quit()
+                        except Exception:
+                            pass
+                        driver = Driver(uc=True, headless=True)
+                    continue
+
+                consecutive_empty = 0
+
+                # Nacionalidade: página do jogador; senão, a bandeira do elenco (coletas antigas, só BR, assumem Brasil)
+                fallback_nat = nationality_pt(p.get("nationality_code")) or p.get("nationality") or "Brasil"
                 merged_player = {
                     "whoscored_player_id": p_id,
                     "name": prof.get("name") or name,
@@ -373,7 +427,7 @@ def main():
                     "age": prof.get("age") or p.get("age"),
                     "birth_date": prof.get("birth_date"),
                     "height": prof.get("height"),
-                    "nationality": prof.get("nationality") or "Brasil",
+                    "nationality": prof.get("nationality") or fallback_nat,
                     "position": prof.get("position") or p.get("position"),
                     "strengths": chars.get("strengths", []),
                     "weaknesses": chars.get("weaknesses", []),
@@ -384,6 +438,9 @@ def main():
                     "league_name": p.get("league_name"),
                 }
 
+                # Desduplicação segura: remove registros antigos desse p_id antes de inserir os atualizados
+                detailed_players = [dp for dp in detailed_players if dp.get("whoscored_player_id") != p_id]
+                all_season_stats = [s for s in all_season_stats if s.get("player_id") != p_id]
                 detailed_players.append(merged_player)
                 all_season_stats.extend(season_stats)
                 processed_ids.add(p_id)

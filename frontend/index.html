@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Scout Data Intelligence - Plataforma Profissional de Scouting</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>⚽</text></svg>">
-    <meta name="description" content="Plataforma de inteligência e análise de scouting para atletas brasileiros nas 11 principais ligas globais.">
+    <meta name="description" content="Plataforma de inteligência e análise de scouting nas 11 principais ligas globais de futebol.">
 
     <!-- Google Fonts: Inter & Outfit -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -78,7 +78,7 @@
                 <div class="ex-about-grid">
                     <div>
                         <h4>1. Recorte &amp; Identificação</h4>
-                        <p>Defina o recorte temporal (última temporada com amostra, temporadas específicas ou carreira), minutagem mínima e filtros demográficos (idade, posição, pé, altura, valor de mercado, liga, clube e características).</p>
+                        <p>Defina o recorte temporal (última temporada com amostra, temporadas específicas ou carreira), minutagem mínima e filtros demográficos (idade, nacionalidade, posição, pé, altura, valor de mercado, liga, clube e características).</p>
                     </div>
                     <div>
                         <h4>2. Todos os Atributos Estatísticos</h4>
@@ -227,14 +227,14 @@
 
 
         <!-- ===================================================================
-             TAB 2: RAIO-X & RADAR DE SCOUTING (TODAS AS 141 ESTATÍSTICAS)
+             TAB 2: RAIO-X & RADAR DE SCOUTING (TODAS AS 142 ESTATÍSTICAS)
              =================================================================== -->
         <section id="tab-dossier" class="tab-pane">
             <div class="ex-topbar">
                 <div class="ex-topbar-left">
                     <h1 class="ex-hero-title">Raio-X &amp; Radar Analítico Completo 🎯</h1>
                     <p class="ex-hero-sub">
-                        Inspecione todas as 141 estatísticas coletadas, compare com a média da função tática e personalize os eixos do Gráfico de Radar com qualquer atributo.
+                        Inspecione todas as 142 estatísticas coletadas, compare com a média da função tática e personalize os eixos do Gráfico de Radar com qualquer atributo.
                     </p>
                 </div>
             </div>
@@ -246,7 +246,7 @@
                         <label class="filter-label" for="dossier-player-search">Buscar &amp; Selecionar Atleta</label>
                         <div class="rx-Combo">
                             <input id="dossier-player-search" type="search" class="ex-input-sm"
-                                   placeholder="Filtrar atleta ou clube (ex: Raphinha, Pedro, Flamengo)...">
+                                   placeholder="Filtrar por nome, clube ou país (ex: Raphinha, Pedro, Arsenal, Brasil)...">
                             <select id="dossier-player-select" class="filter-select"></select>
                         </div>
                     </div>
@@ -255,7 +255,7 @@
                         <label class="filter-label" for="dossier-compare-search">Comparar no Radar (2º Atleta Opcional)</label>
                         <div class="rx-Combo">
                             <input id="dossier-compare-search" type="search" class="ex-input-sm"
-                                   placeholder="Filtrar 2º atleta p/ sobrepor...">
+                                   placeholder="Filtrar 2º atleta por nome, clube ou país...">
                             <div style="display: flex; gap: 0.4rem;">
                                 <select id="dossier-compare-select" class="filter-select" style="flex: 1;">
                                     <option value="">Sem comparação (apenas atleta principal)</option>
@@ -294,24 +294,24 @@
 
             <!-- Dossier Grid (Radar Chart Configurável + Qualitative Insights) -->
             <div class="dossier-grid">
-                <!-- Left: Radar Chart & Custom Axis Selector (141 Statistics) -->
+                <!-- Left: Radar Chart & Custom Axis Selector (142 Statistics) -->
                 <div class="radar-container-card">
                     <div class="rx-radar-head">
                         <div>
                             <h3 class="card-heading" style="margin-bottom: 0.2rem;">🎯 Radar Tático P90 &amp; Percentis</h3>
                             <p style="font-size: 0.78rem; color: var(--text-muted); margin: 0;">
-                                Percentis (0–100%) calculados frente aos atletas da mesma função tática. Personalize com qualquer uma das 141 estatísticas.
+                                Percentis (0–100%) calculados frente aos atletas da mesma função tática. Personalize com qualquer uma das 142 estatísticas.
                             </p>
                         </div>
                         <span id="dossier-radar-axis-count" class="ex-badge">8 eixos</span>
                     </div>
 
-                    <!-- Configurador de Eixos do Radar (Todas as 141 Estatísticas) -->
+                    <!-- Configurador de Eixos do Radar (Todas as 142 Estatísticas) -->
                     <div class="rx-radar-builder">
                         <input id="dossier-radar-search" type="search" class="ex-input-sm rx-radar-search"
                                placeholder="Filtrar atributo p/ o Radar...">
                         <select id="dossier-radar-add" class="filter-select rx-radar-add">
-                            <option value="">+ Adicionar estatística ao Radar (141 disponíveis)...</option>
+                            <option value="">+ Adicionar estatística ao Radar (142 disponíveis)...</option>
                         </select>
                         <button id="dossier-radar-reset" type="button" class="btn-ghost" title="Restaurar os 8 atributos padrão da função tática">
                             ↺ Padrão da Função
@@ -363,7 +363,14 @@
 
                     <!-- Atletas Similares -->
                     <div class="info-panel-card">
-                        <h4 class="card-heading" style="color: var(--accent-gold);">👥 Atletas Brasileiros Mais Similares</h4>
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 0.35rem;">
+                            <h4 class="card-heading" style="color: var(--accent-gold); margin: 0;">👥 Atletas Mais Similares</h4>
+                            <select id="similar-nationality" class="filter-select"
+                                    style="padding: 0.28rem 0.55rem; font-size: 0.75rem; width: auto; max-width: 185px;"
+                                    aria-label="Filtrar nacionalidade dos atletas similares">
+                                <option value="">Todas as nacionalidades</option>
+                            </select>
+                        </div>
                         <p style="font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.75rem;">
                             Proximidade euclidiana calculada sobre os eixos ativos do Radar dentro da mesma função tática.
                         </p>
@@ -373,7 +380,7 @@
             </div>
 
             <!-- ===============================================================
-                 RAIO-X ESTATÍSTICO COMPLETO: TODAS AS 141 ESTATÍSTICAS (12 CATEGORIAS)
+                 RAIO-X ESTATÍSTICO COMPLETO: TODAS AS 142 ESTATÍSTICAS (12 CATEGORIAS)
                  =============================================================== -->
             <div class="rx-full-section">
                 <div class="rx-full-header">
@@ -382,13 +389,13 @@
                             📊 Raio-X Estatístico Completo — Todas as Estatísticas Coletadas
                         </h2>
                         <p id="dossier-stats-summary" style="font-size: 0.82rem; color: var(--text-secondary); margin: 0;">
-                            Exibindo todas as 141 estatísticas distribuídas em 12 categorias (clique em 🎯 para fixar/remover qualquer métrica no Radar).
+                            Exibindo todas as 142 estatísticas distribuídas em 12 categorias (clique em 🎯 para fixar/remover qualquer métrica no Radar).
                         </p>
                     </div>
 
                     <div class="rx-full-actions">
                         <div class="ex-modes" id="dossier-stat-filter-toggle">
-                            <button type="button" class="ex-mode-btn active" data-filter="all">Todas (141)</button>
+                            <button type="button" class="ex-mode-btn active" data-filter="all">Todas (142)</button>
                             <button type="button" class="ex-mode-btn" data-filter="nonzero">Com Registro (&gt; 0)</button>
                         </div>
                         <button id="dossier-expand-all" type="button" class="btn-ghost">Expandir todas</button>
@@ -398,34 +405,34 @@
 
                 <div class="rx-full-filters">
                     <input id="dossier-stat-search" type="search" class="ex-input-sm rx-stat-search"
-                           placeholder="🔎 Filtrar entre as 141 estatísticas (ex: gols, passes longos, dribles, velocidade, defesas, PPM, MOTM)...">
+                           placeholder="🔎 Filtrar entre as 142 estatísticas (ex: gols, passes longos, dribles, velocidade, defesas, PPM, MOTM)...">
                     <select id="dossier-cat-filter" class="filter-select rx-cat-filter">
                         <option value="">Todas as 12 Categorias</option>
                     </select>
                 </div>
 
                 <div id="dossier-all-stats" class="rx-categories-stack">
-                    <!-- Preenchido via app.js com todas as 12 categorias e 141 estatísticas -->
+                    <!-- Preenchido via app.js com todas as 12 categorias e 142 estatísticas -->
                 </div>
             </div>
         </section>
 
 
         <!-- ===================================================================
-             TAB 3: RANKINGS & LÍDERES (TODAS AS 141 ESTATÍSTICAS)
+             TAB 3: RANKINGS & LÍDERES (TODAS AS 142 ESTATÍSTICAS)
              =================================================================== -->
         <section id="tab-rankings" class="tab-pane">
             <div class="ex-topbar">
                 <div class="ex-topbar-left">
                     <h1 class="ex-hero-title">Rankings &amp; Líderes por Atributo 🏆</h1>
                     <p class="ex-hero-sub">
-                        Classifique os melhores atletas brasileiros em qualquer uma das 141 estatísticas coletadas e compare com as métricas de referência por posição.
+                        Classifique os líderes entre os atletas monitorados em qualquer uma das 142 estatísticas coletadas e compare com as métricas de referência por posição.
                     </p>
                 </div>
             </div>
 
             <div class="filter-card" style="margin-bottom: 1.25rem;">
-                <!-- Linha 1: Busca rápida + Seletor de todas as 141 estatísticas + Modo + Ordem -->
+                <!-- Linha 1: Busca rápida + Seletor de todas as 142 estatísticas + Modo + Ordem -->
                 <div class="rk-controls-grid">
                     <div class="filter-group rk-span-2">
                         <label class="filter-label" for="ranking-metric-search">Filtrar Estatística</label>
@@ -434,7 +441,7 @@
                     </div>
 
                     <div class="filter-group rk-span-3">
-                        <label class="filter-label" for="ranking-metric">Atributo Selecionado (141 Estatísticas)</label>
+                        <label class="filter-label" for="ranking-metric">Atributo Selecionado (142 Estatísticas)</label>
                         <select id="ranking-metric" class="filter-select">
                             <option value="goals">Gols</option>
                         </select>
@@ -481,6 +488,13 @@
                     </div>
 
                     <div class="filter-group">
+                        <label class="filter-label" for="ranking-nationality">Nacionalidade</label>
+                        <select id="ranking-nationality" class="filter-select">
+                            <option value="">Todas as Nacionalidades</option>
+                        </select>
+                    </div>
+
+                    <div class="filter-group rk-span-2">
                         <label class="filter-label" for="ranking-season">Recorte de Temporada</label>
                         <select id="ranking-season" class="filter-select">
                             <option value="latest" selected>Última temporada c/ amostra</option>

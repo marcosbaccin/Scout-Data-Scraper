@@ -221,11 +221,18 @@ function renderPlayerCard(p) {
 // =============================================================================
 // RAIO-X & RADAR DE SCOUTING (TAB 2 - TODAS AS 143 ESTATÍSTICAS)
 // =============================================================================
+const DOSSIER_SELECT_LIMIT = 80;
+
 const DossierState = {
     schema: null,
     players: [],
+    mainOptions: [],
+    mainTotal: 0,
+    compareOptions: [],
+    compareTotal: 0,
     currentPlayerId: null,
     comparePlayerId: '',
+    similarNationality: '',
     season: 'latest',
     minMinutes: 450,
     dossierData: null,
@@ -240,6 +247,10 @@ const DossierState = {
     loading: false,
     simTimer: null,
     debounceTimer: null,
+    mainSearchTimer: null,
+    compSearchTimer: null,
+    mainReqSeq: 0,
+    compReqSeq: 0,
 };
 
 function escHtml(str) {
@@ -258,6 +269,18 @@ function pctBarClass(pct) {
     return 'rx-pct-low';
 }
 
+async function fetchDirectoryPlayers(queryText = '', includeIds = []) {
+    const params = new URLSearchParams();
+    params.set('limit', String(DOSSIER_SELECT_LIMIT));
+    if (queryText && queryText.trim()) {
+        params.set('q', queryText.trim());
+    }
+    includeIds.filter(Boolean).forEach(id => params.append('include_ids', String(id)));
+    const res = await fetch(`${API_BASE}/explorer/players?${params.toString()}`);
+    if (!res.ok) return { total: 0, returned: 0, players: [] };
+    return await res.json();
+}
+
 async function ensureDossierCatalog() {
     if (!DossierState.schema) {
         if (RankingState.schema) {
@@ -274,19 +297,34 @@ async function ensureDossierCatalog() {
         populateDossierStaticOptions();
     }
 
-    if (!DossierState.players.length) {
-        const resP = await fetch(`${API_BASE}/explorer/players`);
-        if (resP.ok) {
-            const pData = await resP.json();
-            DossierState.players = pData.players || [];
-            populateDossierPlayerSelects();
-        }
+    if (!DossierState.mainOptions.length) {
+        const pData = await fetchDirectoryPlayers('', [DossierState.currentPlayerId, DossierState.comparePlayerId]);
+        DossierState.mainOptions = pData.players || [];
+        DossierState.mainTotal = pData.total || 0;
+        DossierState.compareOptions = pData.players || [];
+        DossierState.compareTotal = pData.total || 0;
+        DossierState.players = DossierState.mainOptions;
+        populateDossierPlayerSelects();
     }
 }
 
 function populateDossierStaticOptions() {
     const schema = DossierState.schema;
     if (!schema) return;
+
+    const pSearch = document.getElementById('dossier-player-search');
+    if (pSearch && schema.total_players) {
+        pSearch.placeholder = `Filtrar entre ${schema.total_players} atletas por nome, clube ou país...`;
+    }
+
+    const simNatSel = document.getElementById('similar-nationality');
+    if (simNatSel) {
+        simNatSel.innerHTML = '<option value="">Todas as nacionalidades</option>' +
+            (schema.nationalities || []).map(n =>
+                `<option value="${escHtml(n.value)}">${escHtml(n.label || n.value)} (${n.players})</option>`
+            ).join('');
+        simNatSel.value = DossierState.similarNationality || '';
+    }
 
     const seasonSel = document.getElementById('dossier-season');
     if (seasonSel) {
@@ -302,7 +340,7 @@ function populateDossierStaticOptions() {
 
     const catSel = document.getElementById('dossier-cat-filter');
     if (catSel) {
-        catSel.innerHTML = '<option value="">Todas as 12 Categorias (143 estatísticas)</option>' +
+        catSel.innerHTML = '<option value="">Todas as 12 Categorias (142 estatísticas)</option>' +
             schema.categories.map(c => {
                 const n = schema.stats.filter(s => s.category === c.id).length;
                 return `<option value="${escHtml(c.id)}">${escHtml(c.icon)} ${escHtml(c.label)} (${n})</option>`;
@@ -312,45 +350,75 @@ function populateDossierStaticOptions() {
     populateDossierRadarAddOptions('');
 }
 
-function populateDossierPlayerSelects(mainQuery = null, compQuery = null) {
-    const mainSearch = mainQuery !== null ? mainQuery : (document.getElementById('dossier-player-search')?.value || '');
-    const compSearch = compQuery !== null ? compQuery : (document.getElementById('dossier-compare-search')?.value || '');
+function formatDirOptionLabel(p, prefix = '') {
+    const nat = p.nationality_code || p.nationality_label || '';
+    const natSuffix = nat ? ` · ${escHtml(nat)}` : '';
+    return `${prefix}${escHtml(p.name)} — ${escHtml(p.current_team || 'Sem clube')} (${escHtml(p.scout_role)}${natSuffix})`;
+}
 
+function renderMainPlayerSelect(mainQuery = null) {
     const mainSel = document.getElementById('dossier-player-select');
-    if (mainSel && DossierState.players.length) {
-        const q = foldRankStr(mainSearch);
-        const filtered = q
-            ? DossierState.players.filter(p => foldRankStr(`${p.name} ${p.current_team} ${p.scout_role} ${p.current_league}`).includes(q))
-            : DossierState.players;
+    if (!mainSel) return;
 
-        const list = filtered.length ? filtered : DossierState.players.slice(0, 30);
-        mainSel.innerHTML = list.map(p =>
-            `<option value="${p.mapping_id}">${escHtml(p.name)} — ${escHtml(p.current_team)} (${escHtml(p.scout_role)})</option>`
-        ).join('');
-
-        if (DossierState.currentPlayerId && list.some(p => String(p.mapping_id) === String(DossierState.currentPlayerId))) {
-            mainSel.value = String(DossierState.currentPlayerId);
-        } else if (q && filtered.length) {
-            mainSel.value = String(filtered[0].mapping_id);
-        }
+    const q = (mainQuery !== null ? mainQuery : (document.getElementById('dossier-player-search')?.value || '')).trim();
+    const list = [...(DossierState.mainOptions || [])];
+    const curProf = DossierState.dossierData?.profile;
+    if (!q && curProf && !list.some(p => String(p.mapping_id) === String(curProf.mapping_id))) {
+        list.unshift({
+            mapping_id: curProf.mapping_id,
+            name: curProf.name,
+            current_team: curProf.current_team,
+            scout_role: curProf.scout_role,
+            nationality_code: curProf.nationality_code,
+            nationality_label: curProf.nationality_label,
+        });
     }
 
+    if (!list.length) {
+        mainSel.innerHTML = '<option value="">Nenhum atleta encontrado para esta busca</option>';
+        return;
+    }
+
+    mainSel.innerHTML = list.map(p =>
+        `<option value="${p.mapping_id}">${formatDirOptionLabel(p)}</option>`
+    ).join('');
+
+    if (DossierState.currentPlayerId && list.some(p => String(p.mapping_id) === String(DossierState.currentPlayerId))) {
+        mainSel.value = String(DossierState.currentPlayerId);
+    } else if (q && list.length) {
+        mainSel.value = String(list[0].mapping_id);
+    }
+}
+
+function renderComparePlayerSelect() {
     const compSel = document.getElementById('dossier-compare-select');
-    if (compSel && DossierState.players.length) {
-        const q2 = foldRankStr(compSearch);
-        const filtered2 = DossierState.players.filter(p => {
-            if (String(p.mapping_id) === String(DossierState.currentPlayerId)) return false;
-            if (!q2) return true;
-            return foldRankStr(`${p.name} ${p.current_team} ${p.scout_role} ${p.current_league}`).includes(q2);
-        });
+    if (compSel) {
+        const list2 = (DossierState.compareOptions || []).filter(
+            p => String(p.mapping_id) !== String(DossierState.currentPlayerId)
+        );
+        const cmpProf = DossierState.compareData?.profile;
+        if (
+            cmpProf &&
+            String(cmpProf.mapping_id) !== String(DossierState.currentPlayerId) &&
+            !list2.some(p => String(p.mapping_id) === String(cmpProf.mapping_id))
+        ) {
+            list2.unshift({
+                mapping_id: cmpProf.mapping_id,
+                name: cmpProf.name,
+                current_team: cmpProf.current_team,
+                scout_role: cmpProf.scout_role,
+                nationality_code: cmpProf.nationality_code,
+                nationality_label: cmpProf.nationality_label,
+            });
+        }
 
         let html = '<option value="">Sem comparação (apenas atleta principal)</option>';
-        html += filtered2.map(p =>
-            `<option value="${p.mapping_id}">⚔️ ${escHtml(p.name)} — ${escHtml(p.current_team)} (${escHtml(p.scout_role)})</option>`
+        html += list2.map(p =>
+            `<option value="${p.mapping_id}">${formatDirOptionLabel(p, '⚔️ ')}</option>`
         ).join('');
         compSel.innerHTML = html;
 
-        if (DossierState.comparePlayerId && filtered2.some(p => String(p.mapping_id) === String(DossierState.comparePlayerId))) {
+        if (DossierState.comparePlayerId && list2.some(p => String(p.mapping_id) === String(DossierState.comparePlayerId))) {
             compSel.value = String(DossierState.comparePlayerId);
         } else {
             compSel.value = '';
@@ -359,6 +427,11 @@ function populateDossierPlayerSelects(mainQuery = null, compQuery = null) {
 
     const clearBtn = document.getElementById('dossier-compare-clear');
     if (clearBtn) clearBtn.hidden = !DossierState.comparePlayerId;
+}
+
+function populateDossierPlayerSelects(mainQuery = null) {
+    renderMainPlayerSelect(mainQuery);
+    renderComparePlayerSelect();
 }
 
 function populateDossierRadarAddOptions(filterText = '') {
@@ -485,10 +558,9 @@ async function loadCurrentDossier() {
             DossierState.lastRole = role;
         }
 
-        // Sincroniza o seletor com o mapping_id resolvido
+        // Sincroniza os seletores com os perfis resolvidos (mesmo fora do top 80 inicial)
         DossierState.currentPlayerId = String(mainData.profile.mapping_id);
-        const mainSel = document.getElementById('dossier-player-select');
-        if (mainSel) mainSel.value = DossierState.currentPlayerId;
+        populateDossierPlayerSelects();
 
         renderDossierHero(mainData.profile, compData ? compData.profile : null);
         renderDossierQualitative(mainData.characteristics);
@@ -514,6 +586,11 @@ function renderDossierHero(prof, compProf = null) {
         : (prof.position_raw ? `<span class="spec-chip">${escHtml(prof.position_raw)}</span>` : '');
 
     const bioItems = [];
+    if (prof.nationality_label || prof.nationality) {
+        const mainNat = prof.nationality_label || prof.nationality;
+        const secNat = prof.secondary_nationality_label || prof.secondary_nationality;
+        bioItems.push(`🌍 ${mainNat}${secNat && secNat !== mainNat ? ` / ${secNat}` : ''}`);
+    }
     if (prof.age !== null && prof.age !== undefined) bioItems.push(`🎂 ${prof.age} anos${prof.birth_date ? ` (${prof.birth_date})` : ''}`);
     else if (prof.birth_date) bioItems.push(`📅 ${prof.birth_date}`);
     if (prof.footed_label) bioItems.push(`👟 Pé ${prof.footed_label}`);
@@ -828,6 +905,9 @@ async function refreshSimilarPlayers() {
             season: DossierState.season || 'latest',
             min_minutes: String(data.profile.effective_min_minutes ?? DossierState.minMinutes),
         });
+        if (DossierState.similarNationality) {
+            params.set('nationality', DossierState.similarNationality);
+        }
         DossierState.radarKeys.forEach(k => params.append('metrics', k));
 
         const resSim = await fetch(`${API_BASE}/players/${encodeURIComponent(data.profile.mapping_id)}/similar?${params.toString()}`);
@@ -883,7 +963,7 @@ function renderSimilarPlayers(similars, container) {
                 <div>
                     <strong>${escHtml(sim.player_name)}</strong>
                     <div style="font-size: 0.78rem; color: var(--text-muted);">
-                        🛡️ ${escHtml(sim.current_team)} • ${escHtml(sim.market_value_raw || 'N/A')}
+                        🛡️ ${escHtml(sim.current_team)}${(sim.nationality_label || sim.nationality) ? ` • 🌍 ${escHtml(sim.nationality_label || sim.nationality)}` : ''} • ${escHtml(sim.market_value_raw || 'N/A')}
                     </div>
                 </div>
                 <div class="rx-sim-actions">
@@ -1047,16 +1127,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const pSearch = document.getElementById('dossier-player-search');
     const pSelect = document.getElementById('dossier-player-select');
     if (pSearch) {
-        pSearch.addEventListener('input', async () => {
-            await ensureDossierCatalog();
-            populateDossierPlayerSelects(pSearch.value, null);
-            if (pSelect && pSelect.value && pSelect.value !== DossierState.currentPlayerId) {
-                clearTimeout(DossierState.debounceTimer);
-                DossierState.debounceTimer = setTimeout(() => {
+        pSearch.addEventListener('input', () => {
+            clearTimeout(DossierState.mainSearchTimer);
+            DossierState.mainSearchTimer = setTimeout(async () => {
+                await ensureDossierCatalog();
+                const qVal = pSearch.value;
+                const seq = ++DossierState.mainReqSeq;
+                const inc = qVal.trim() ? [] : [DossierState.currentPlayerId];
+                const pData = await fetchDirectoryPlayers(qVal, inc);
+                if (seq !== DossierState.mainReqSeq) return;
+                DossierState.mainOptions = pData.players || [];
+                DossierState.mainTotal = pData.total || 0;
+                DossierState.players = DossierState.mainOptions;
+                renderMainPlayerSelect(qVal);
+                if (qVal.trim() && pSelect && pSelect.value && pSelect.value !== DossierState.currentPlayerId) {
                     DossierState.currentPlayerId = pSelect.value;
                     loadCurrentDossier();
-                }, 260);
-            }
+                }
+            }, 200);
         });
     }
     if (pSelect) {
@@ -1071,18 +1159,41 @@ document.addEventListener('DOMContentLoaded', () => {
     const cSearch = document.getElementById('dossier-compare-search');
     const cSelect = document.getElementById('dossier-compare-select');
     if (cSearch) {
-        cSearch.addEventListener('input', async () => {
-            await ensureDossierCatalog();
-            populateDossierPlayerSelects(null, cSearch.value);
+        cSearch.addEventListener('input', () => {
+            clearTimeout(DossierState.compSearchTimer);
+            DossierState.compSearchTimer = setTimeout(async () => {
+                await ensureDossierCatalog();
+                const qVal = cSearch.value;
+                const seq = ++DossierState.compReqSeq;
+                const inc = qVal.trim() ? [] : [DossierState.comparePlayerId];
+                const pData = await fetchDirectoryPlayers(qVal, inc);
+                if (seq !== DossierState.compReqSeq) return;
+                DossierState.compareOptions = pData.players || [];
+                DossierState.compareTotal = pData.total || 0;
+                renderComparePlayerSelect();
+            }, 200);
         });
     }
     if (cSelect) {
         cSelect.addEventListener('change', () => setComparePlayer(cSelect.value));
     }
-    document.getElementById('dossier-compare-clear')?.addEventListener('click', () => {
-        if (cSearch) cSearch.value = '';
+    document.getElementById('dossier-compare-clear')?.addEventListener('click', async () => {
+        if (cSearch && cSearch.value) {
+            cSearch.value = '';
+            const pData = await fetchDirectoryPlayers('', []);
+            DossierState.compareOptions = pData.players || [];
+            DossierState.compareTotal = pData.total || 0;
+        }
         setComparePlayer('');
     });
+
+    const simNatEl = document.getElementById('similar-nationality');
+    if (simNatEl) {
+        simNatEl.addEventListener('change', () => {
+            DossierState.similarNationality = simNatEl.value || '';
+            refreshSimilarPlayers();
+        });
+    }
 
     const seasonEl = document.getElementById('dossier-season');
     if (seasonEl) {
@@ -1218,11 +1329,19 @@ async function ensureRankingCatalog() {
     const schema = RankingState.schema;
     RankingState.domPopulated = true;
 
-    // Popula Liga Atual
+    // Popula Liga Atual e Nacionalidade
     const leagueSel = document.getElementById('ranking-league');
     if (leagueSel) {
         leagueSel.innerHTML = '<option value="">Todas as 11 Ligas</option>' +
-            schema.leagues.map(l => `<option value="${l.value}">${l.label}</option>`).join('');
+            schema.leagues.map(l => `<option value="${escHtml(l.value)}">${escHtml(l.label)}</option>`).join('');
+    }
+
+    const natSel = document.getElementById('ranking-nationality');
+    if (natSel) {
+        natSel.innerHTML = '<option value="">Todas as Nacionalidades</option>' +
+            (schema.nationalities || []).map(n =>
+                `<option value="${escHtml(n.value)}">${escHtml(n.label || n.value)} (${n.players})</option>`
+            ).join('');
     }
 
     // Popula Temporadas
@@ -1315,6 +1434,7 @@ async function loadRankings() {
     const order = document.getElementById('ranking-order')?.value || 'desc';
     const role = document.getElementById('ranking-role')?.value || '';
     const league = document.getElementById('ranking-league')?.value || '';
+    const nationality = document.getElementById('ranking-nationality')?.value || '';
     const season = document.getElementById('ranking-season')?.value || 'latest';
     const minMinutes = Math.max(0, Number(document.getElementById('ranking-min-minutes')?.value) || 0);
     const limit = document.getElementById('ranking-limit')?.value || '20';
@@ -1331,6 +1451,7 @@ async function loadRankings() {
     });
     if (role) params.append('role', role);
     if (league) params.append('league', league);
+    if (nationality) params.append('nationality', nationality);
 
     try {
         const res = await fetch(`${API_BASE}/analytics/rankings?${params.toString()}`);
@@ -1378,12 +1499,17 @@ async function loadRankings() {
                 : '—';
             const sampleTxt = `${r.season_used || ''} • ${r.minutes_played}'`;
 
+            const subMeta = [
+                r.nationality_label || r.nationality || '',
+                r.age ? `${r.age} anos` : '',
+            ].filter(Boolean).join(' • ');
+
             return `
                 <tr style="cursor: pointer;" onclick="openPlayerDossier('${r.mapping_id}', ${minMinutes})">
                     <td style="font-weight: 700;">${medal}</td>
                     <td>
-                        <div style="font-weight: 700; color: #fff;">${r.name}</div>
-                        ${r.age ? `<div style="font-size: 0.74rem; color: var(--text-muted);">${r.age} anos</div>` : ''}
+                        <div style="font-weight: 700; color: #fff;">${escHtml(r.name)}</div>
+                        ${subMeta ? `<div style="font-size: 0.74rem; color: var(--text-muted);">${escHtml(subMeta)}</div>` : ''}
                     </td>
                     <td><span class="role-badge role-${r.scout_role}">${r.scout_role}</span></td>
                     <td>
@@ -1562,7 +1688,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    ['ranking-metric', 'ranking-mode', 'ranking-order', 'ranking-role', 'ranking-league', 'ranking-season', 'ranking-limit'].forEach(id => {
+    ['ranking-metric', 'ranking-mode', 'ranking-order', 'ranking-role', 'ranking-league', 'ranking-nationality', 'ranking-season', 'ranking-limit'].forEach(id => {
         const el = document.getElementById(id);
         if (el) {
             el.addEventListener('change', () => {

@@ -98,7 +98,7 @@ try:
         page.goto(BASE + "/dashboard", wait_until="networkidle")
         page.wait_for_selector(".ex-card", timeout=15000)
         n = page.locator("#ex-stats .ex-stat-item").count()
-        assert n == 141, n
+        assert n == 142, n
         page.locator("button[data-action='radar']").first.click()
         page.wait_for_selector("#dossier-all-stats details.rx-cat-card", timeout=12000)
         page.click("button.nav-tab-btn[data-tab='rankings']")

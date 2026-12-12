@@ -2,7 +2,7 @@
 ⚽ Scout Data Intelligence API (FastAPI)
 
 API RESTful para consulta, filtragem, inteligência e análise avançada de dados
-de jogadores brasileiros nas 11 principais ligas globais de futebol:
+de atletas monitorados nas 11 principais ligas globais de futebol:
 - /players: Busca e listagem com filtros avançados por papel tático, liga, clube e valuation.
 - /players/{id}: Dossiê cadastral detalhado com características qualitativas das 4 fontes.
 - /players/{id}/dossier: Dossiê analítico com Radar Chart P90 e percentis ranqueados por posição.
@@ -30,6 +30,12 @@ if BASE_DIR not in sys.path:
 
 from analytics_engine import ScoutAnalyticsEngine, RADAR_METRICS_BY_ROLE
 from api.explorer import router as explorer_router
+from core.nationalities import (
+    nationality_alpha2,
+    nationality_pt,
+    nationality_variants,
+    normalize_nationality,
+)
 from core.security import install_security, load_security_settings
 from core.settings import DB_PATH
 from explorer_engine import ExplorerError, get_engine as get_explorer_engine
@@ -39,7 +45,7 @@ SECURITY = load_security_settings()
 app = FastAPI(
     title="⚽ Scout Data Intelligence API",
     version="2.1",
-    description="API RESTful de Scouting Esportivo de Alto Desempenho para Atletas Brasileiros",
+    description="API RESTful de Scouting Esportivo de Alto Desempenho nas 11 Principais Ligas Globais",
     # Em produção a documentação interativa fica desligada (DOCS_ENABLED=true para reativar).
     docs_url="/docs" if SECURITY.docs_enabled else None,
     redoc_url="/redoc" if SECURITY.docs_enabled else None,
@@ -93,6 +99,8 @@ class PlayerSummary(BaseModel):
     current_league: Optional[str] = None
     birth_date: Optional[str] = None
     nationality: Optional[str] = None
+    nationality_label: Optional[str] = None
+    nationality_code: Optional[str] = None
     market_value_eur: Optional[int] = None
     market_value_raw: Optional[str] = None
     sofascore_id: Optional[int] = None
@@ -155,8 +163,27 @@ def get_metadata():
                 "SELECT DISTINCT current_team FROM v_player_profiles WHERE current_team IS NOT NULL ORDER BY current_team ASC"
             ).fetchall()
         ]
+        nat_counts: Dict[str, int] = {}
+        for raw_nat, cnt in conn.execute(
+            "SELECT nationality, COUNT(*) FROM v_player_profiles WHERE nationality IS NOT NULL GROUP BY nationality"
+        ).fetchall():
+            canon = normalize_nationality(raw_nat)
+            if canon:
+                nat_counts[canon] = nat_counts.get(canon, 0) + int(cnt)
+        nationalities = sorted(
+            [
+                {
+                    "value": canon,
+                    "label": nationality_pt(canon) or canon,
+                    "code": nationality_alpha2(canon),
+                    "players": cnt,
+                }
+                for canon, cnt in nat_counts.items()
+            ],
+            key=lambda x: (-x["players"], x["label"].casefold()),
+        )
     except Exception:
-        seasons, competitions, leagues, teams = [], [], [], []
+        seasons, competitions, leagues, teams, nationalities = [], [], [], [], []
     finally:
         conn.close()
 
@@ -175,6 +202,7 @@ def get_metadata():
         "competitions": competitions,
         "leagues": leagues,
         "teams": teams,
+        "nationalities": nationalities,
         "roles": roles,
         "categories": ["ATT", "MID", "DEF", "GK"],
     }
@@ -187,6 +215,7 @@ def list_players(
     category: Optional[str] = Query(None, description="Filtrar por Macro-Categoria (ATT, MID, DEF, GK)"),
     league: Optional[str] = Query(None, description="Filtrar por Liga Atual"),
     team: Optional[str] = Query(None, description="Filtrar por Clube Atual"),
+    nationality: Optional[str] = Query(None, description="Filtrar por Nacionalidade (ex.: Brazil, Brasil, BR, England, Inglaterra)"),
     min_valuation: Optional[int] = Query(None, description="Valor de mercado mínimo em Euros"),
     max_valuation: Optional[int] = Query(None, description="Valor de mercado máximo em Euros"),
     page: int = Query(1, ge=1, description="Número da página"),
@@ -212,6 +241,12 @@ def list_players(
     if team:
         where_clauses.append("current_team LIKE ?")
         params.append(f"%{team}%")
+    if nationality:
+        variants = nationality_variants(nationality)
+        if variants:
+            placeholders = ",".join("?" for _ in variants)
+            where_clauses.append(f"nationality COLLATE NOCASE IN ({placeholders})")
+            params.extend(variants)
     if min_valuation is not None:
         where_clauses.append("market_value_eur >= ?")
         params.append(min_valuation)
@@ -239,7 +274,14 @@ def list_players(
         LIMIT ? OFFSET ?
         """
         rows = conn.execute(query_sql, params + [page_size, offset]).fetchall()
-        items = [dict(r) for r in rows]
+        items = []
+        for r in rows:
+            d = dict(r)
+            nat_canon = normalize_nationality(d.get("nationality"))
+            d["nationality"] = nat_canon
+            d["nationality_label"] = nationality_pt(nat_canon)
+            d["nationality_code"] = nationality_alpha2(nat_canon)
+            items.append(d)
     finally:
         conn.close()
 
@@ -268,6 +310,10 @@ def get_player_profile(player_id: str):
             raise HTTPException(status_code=404, detail=f"Jogador '{player_id}' não encontrado.")
 
         profile_dict = dict(row)
+        nat_canon = normalize_nationality(profile_dict.get("nationality"))
+        profile_dict["nationality"] = nat_canon
+        profile_dict["nationality_label"] = nationality_pt(nat_canon)
+        profile_dict["nationality_code"] = nationality_alpha2(nat_canon)
 
         # Decodifica características JSON do WhoScored
         profile_dict["player_strengths"] = safe_json_loads(profile_dict.get("player_strengths"))
@@ -298,10 +344,10 @@ def get_player_dossier(
     player_id: str,
     season: Optional[str] = Query(None, description="Temporada analítica ('latest', 'all', '26/27', '2026', '25/26', '2025'...)"),
     min_minutes: int = Query(450, ge=0, description="Minutos mínimos jogados no universo posicional de percentis"),
-    metrics: Optional[List[str]] = Query(None, description="Lista opcional de chaves das 141 estatísticas para os eixos do Radar"),
+    metrics: Optional[List[str]] = Query(None, description="Lista opcional de chaves das 142 estatísticas para os eixos do Radar"),
 ):
     """
-    Retorna o Raio-X & Radar completo do atleta com TODAS as 141 estatísticas agrupadas nas 12 categorias
+    Retorna o Raio-X & Radar completo do atleta com TODAS as 142 estatísticas agrupadas nas 12 categorias
     (Total/Taxa, Por 90', Média da Função e Percentil Posicional), além dos eixos do Radar e atributos qualitativos.
     """
     dossier = get_explorer_engine().dossier(
@@ -324,10 +370,11 @@ def get_similar_players(
     season: Optional[str] = Query(None, description="Temporada para cálculo da similaridade ('latest', 'all', ou temporada específica)"),
     top_n: int = Query(5, ge=1, le=20, description="Quantidade de atletas similares a retornar"),
     min_minutes: int = Query(450, ge=0, description="Minutos mínimos jogados"),
-    metrics: Optional[List[str]] = Query(None, description="Lista opcional das 141 estatísticas para ponderar a similaridade"),
+    metrics: Optional[List[str]] = Query(None, description="Lista opcional das 142 estatísticas para ponderar a similaridade"),
+    nationality: Optional[str] = Query(None, description="Filtrar atletas similares por nacionalidade"),
 ):
     """
-    Identifica os atletas brasileiros mais similares na mesma função tática,
+    Identifica os atletas mais similares na mesma função tática,
     utilizando cálculo de proximidade euclidiana no espaço vetorial de percentis (padrão da função ou eixos customizados do radar).
     """
     similars = get_explorer_engine().similar(
@@ -336,6 +383,7 @@ def get_similar_players(
         top_n=top_n,
         min_minutes=min_minutes,
         metrics=metrics,
+        nationality=nationality,
     )
     return {
         "target_player": player_id,
@@ -346,19 +394,20 @@ def get_similar_players(
 
 @app.get("/analytics/rankings", tags=["Analytics & Radar"])
 def get_metric_rankings(
-    metric: str = Query("goals", description="Qualquer uma das 141 estatísticas do catálogo (ex: goals, expected_goals, assists, key_passes, tackles, saves_pct, top_speed, fbref_team_ppm...)"),
+    metric: str = Query("goals", description="Qualquer uma das 142 estatísticas do catálogo (ex: goals, expected_goals, assists, key_passes, tackles, saves_pct, top_speed, fbref_team_ppm...)"),
     mode: str = Query("auto", pattern="^(auto|p90|total)$", description="Critério do ranking: 'auto' (p90 se aplicável), 'p90' (por 90 min) ou 'total' (valor agregado / taxa)"),
     order: str = Query("desc", pattern="^(desc|asc)$", description="Direção: 'desc' (maiores) ou 'asc' (menores)"),
     role: Optional[str] = Query(None, description="Filtrar por função tática (ST, WNG, CM_AM, DM, FB, CB, GK)"),
     category: Optional[str] = Query(None, description="Filtrar por macro-categoria (ATT, MID, DEF, GK)"),
     league: Optional[str] = Query(None, description="Filtrar por liga atual"),
+    nationality: Optional[str] = Query(None, description="Filtrar por nacionalidade (ex.: Brazil, Brasil, BR, England, Inglaterra)"),
     season: Optional[str] = Query(None, description="Temporada ('latest', 'all', '26/27', '2026', '25/26', '2025'...)"),
     competition: Optional[str] = Query(None, description="Filtrar por competição específica"),
     min_minutes: int = Query(450, ge=0, description="Minutos mínimos jogados no recorte"),
     limit: int = Query(20, ge=1, le=100, description="Quantidade de atletas no ranking (Top N)"),
 ):
     """
-    Retorna o ranking de líderes para qualquer uma das 141 estatísticas coletadas,
+    Retorna o ranking de líderes para qualquer uma das 142 estatísticas coletadas,
     com suporte a ordenação Por 90' ou Total/Taxa e métricas de referência (benchmarks) por posição.
     """
     try:
@@ -373,6 +422,7 @@ def get_metric_rankings(
             competition=competition,
             min_minutes=min_minutes,
             limit=limit,
+            nationality=nationality,
         )
     except ExplorerError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

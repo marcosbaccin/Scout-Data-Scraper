@@ -21,59 +21,18 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.leagues import transfermarkt_leagues
+from core.scrape_options import ScrapeOptions, load_json, parse_scrape_options
+
 BASE_URL = "https://www.transfermarkt.com.br"
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(CURRENT_DIR, "data")
 CSV_OUTPUT = os.path.join(CURRENT_DIR, "teams_to_scrape.csv")
 JSON_OUTPUT = os.path.join(DATA_DIR, "teams_to_scrape.json")
 
-# Ligas configuradas pelo usuário (México Apertura selecionado para representar a Liga MX)
-LEAGUES = {
-    "ING": {
-        "name": "Premier League",
-        "url": "https://www.transfermarkt.com.br/premier-league/startseite/wettbewerb/GB1",
-    },
-    "ESP": {
-        "name": "LaLiga",
-        "url": "https://www.transfermarkt.com.br/laliga/startseite/wettbewerb/ES1",
-    },
-    "ITA": {
-        "name": "Serie A",
-        "url": "https://www.transfermarkt.com.br/serie-a/startseite/wettbewerb/IT1",
-    },
-    "ALE": {
-        "name": "Bundesliga",
-        "url": "https://www.transfermarkt.com.br/bundesliga/startseite/wettbewerb/L1",
-    },
-    "FRA": {
-        "name": "Ligue 1",
-        "url": "https://www.transfermarkt.com.br/ligue-1/startseite/wettbewerb/FR1",
-    },
-    "BRA": {
-        "name": "Campeonato Brasileiro Série A",
-        "url": "https://www.transfermarkt.com.br/campeonato-brasileiro-serie-a/startseite/wettbewerb/BRA1",
-    },
-    "EUA": {
-        "name": "Major League Soccer",
-        "url": "https://www.transfermarkt.com.br/major-league-soccer/startseite/wettbewerb/MLS1",
-    },
-    "MEX": {
-        "name": "Liga MX Apertura",
-        "url": "https://www.transfermarkt.com.br/liga-mx-apertura/startseite/wettbewerb/MEXA",
-    },
-    "HOL": {
-        "name": "Eredivisie",
-        "url": "https://www.transfermarkt.com.br/eredivisie/startseite/wettbewerb/NL1",
-    },
-    "POR": {
-        "name": "Liga Portugal",
-        "url": "https://www.transfermarkt.com.br/liga-portugal/startseite/wettbewerb/PO1",
-    },
-    "ARA": {
-        "name": "Saudi Pro League",
-        "url": "https://www.transfermarkt.com.br/saudi-pro-league/startseite/wettbewerb/SA1",
-    },
-}
+# Catálogo completo (fonte única: core/leagues.py). A seleção efetiva vem de --league.
+LEAGUES = transfermarkt_leagues()
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -163,18 +122,28 @@ def extract_teams_from_league(code, league_info):
     return teams
 
 
-def scrape_all_teams():
+def scrape_all_teams(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+    selected = transfermarkt_leagues(options.leagues)
     os.makedirs(DATA_DIR, exist_ok=True)
-    all_teams = []
+    new_teams = []
 
     print("=" * 80)
     print(" INICIANDO MAPEAMENTO DE CLUBES NO TRANSFERMARKT")
+    print(f" {options.describe()}")
     print("=" * 80)
 
-    for code, info in LEAGUES.items():
+    for code, info in selected.items():
         teams = extract_teams_from_league(code, info)
-        all_teams.extend(teams)
+        new_teams.extend(teams)
         time.sleep(1.2)  # Pausa respeitosa entre ligas
+
+    # Mescla com as ligas já mapeadas (coletar a liga Y amanhã não apaga a liga X de hoje).
+    # Se uma liga selecionada falhar (0 clubes), preserva o mapeamento anterior dela.
+    fetched_codes = {t["league_code"] for t in new_teams}
+    previous = load_json(JSON_OUTPUT, [])
+    kept = [t for t in previous if t.get("league_code") not in fetched_codes]
+    all_teams = kept + new_teams
 
     # Salva em CSV
     with open(CSV_OUTPUT, "w", encoding="utf-8-sig", newline="") as f:
@@ -182,7 +151,7 @@ def scrape_all_teams():
             "league_code", "league_name", "club_name", "club_url",
             "squad_size", "avg_age", "foreigners", "total_market_value",
         ]
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(all_teams)
 
@@ -192,8 +161,8 @@ def scrape_all_teams():
 
     print("\n" + "=" * 80)
     print(f"[+] MAPEAMENTO FINALIZADO!")
-    print(f"    -> Total de ligas processadas: {len(LEAGUES)}")
-    print(f"    -> Total de clubes extraídos: {len(all_teams)}")
+    print(f"    -> Ligas processadas nesta execução: {len(selected)}")
+    print(f"    -> Clubes extraídos nesta execução: {len(new_teams)} (total no mapa: {len(all_teams)})")
     print(f"    -> Arquivo CSV salvo em: {CSV_OUTPUT}")
     print(f"    -> Arquivo JSON salvo em: {JSON_OUTPUT}")
     print("=" * 80)

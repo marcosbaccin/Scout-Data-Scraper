@@ -10,26 +10,46 @@ import datetime as dt
 import json
 import os
 import sys
+from typing import Optional, Sequence
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import get_session, init_db
+from core.leagues import ALL_LEAGUE_CODES, parse_league_arg, resolve_leagues
 from core.models import TransfermarktPlayer
+from core.nationalities import normalize_nationality
 
 JSON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrapers", "transfermarkt", "data", "brazilian_players.json")
 
 
-def load_transfermarkt_db():
-    if not os.path.exists(JSON_PATH):
-        print(f"[!] Erro: Arquivo {JSON_PATH} não encontrado.")
+def load_transfermarkt_db(
+    league_codes: Optional[Sequence[str]] = None,
+    json_path: str = JSON_PATH,
+    db_session=None,
+):
+    if not os.path.exists(json_path):
+        print(f"[!] Erro: Arquivo {json_path} não encontrado.")
         return
 
-    init_db()  # Garante tabelas e views atualizadas
-    session = get_session()
+    codes = resolve_leagues(league_codes)
+    all_leagues = set(codes) == set(ALL_LEAGUE_CODES)
+    selected_codes = set(codes)
 
-    print("[*] Iniciando carga de jogadores do Transfermarkt no scout.db...")
+    owns_session = db_session is None
+    if owns_session:
+        init_db()  # Garante tabelas e views atualizadas
+    session = db_session or get_session()
 
-    with open(JSON_PATH, "r", encoding="utf-8") as f:
+    scope_desc = "todas as ligas" if all_leagues else ", ".join(codes)
+    print(f"[*] Iniciando carga do Transfermarkt no scout.db ({scope_desc})...")
+
+    with open(json_path, "r", encoding="utf-8") as f:
         players_data = json.load(f)
+
+    if not all_leagues:
+        players_data = [
+            p for p in players_data
+            if not p.get("league_code") or p.get("league_code") in selected_codes
+        ]
 
     loaded = updated = 0
 
@@ -53,8 +73,8 @@ def load_transfermarkt_db():
             position=p.get("position"),
             birth_date=birth,
             age=p.get("age"),
-            nationality=p.get("nationality", "Brasil"),
-            secondary_nationality=p.get("secondary_nationality"),
+            nationality=normalize_nationality(p.get("nationality")) or "Brazil",
+            secondary_nationality=normalize_nationality(p.get("secondary_nationality")),
             current_club=p.get("current_club"),
             league_code=p.get("league_code"),
             league_name=p.get("league_name"),
@@ -76,13 +96,14 @@ def load_transfermarkt_db():
             session.commit()
 
     session.commit()
-    session.close()
+    if owns_session:
+        session.close()
 
     print(f"\n[+] Carga do Transfermarkt concluída com sucesso!")
     print(f"    -> {loaded} novos jogadores inseridos.")
     print(f"    -> {updated} jogadores atualizados.")
-    print(f"    -> Total na base: {loaded + updated} jogadores brasileiros.")
+    print(f"    -> Total no lote: {loaded + updated} atletas.")
 
 
 if __name__ == "__main__":
-    load_transfermarkt_db()
+    load_transfermarkt_db(league_codes=parse_league_arg())

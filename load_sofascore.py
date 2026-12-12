@@ -12,10 +12,14 @@ import collections
 import json
 import os
 import sys
+from typing import Optional, Sequence
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from core.database import get_session
+from core.leagues import ALL_LEAGUE_CODES, parse_league_arg, resolve_leagues, sofascore_leagues_config
 from core.models import SofascoreCharacteristic, SofascorePlayer, SofascorePlayerPosition, SofascoreStat
+from core.nationalities import _PT_NAMES, normalize_nationality
+from core.seasons import normalize_season_label
 from core.settings import SOFASCORE_DATA_DIR
 from core.sofascore_metrics import DERIVED_METRICS, RAW_METRICS, column_name
 
@@ -39,16 +43,32 @@ def _characteristics(chars):
     return rows
 
 
-def build_sofascore_db():
-    if not os.path.exists(JSON_PATH):
-        print(f"[!] Erro: Arquivo {JSON_PATH} não encontrado.")
+def build_sofascore_db(
+    league_codes: Optional[Sequence[str]] = None,
+    json_path: str = JSON_PATH,
+    db_session=None,
+):
+    if not os.path.exists(json_path):
+        print(f"[!] Erro: Arquivo {json_path} não encontrado.")
         return
 
-    with open(JSON_PATH, "r", encoding="utf-8") as f:
+    codes = resolve_leagues(league_codes)
+    all_leagues = set(codes) == set(ALL_LEAGUE_CODES)
+    selected_leagues = set(sofascore_leagues_config(codes).keys())
+
+    with open(json_path, "r", encoding="utf-8") as f:
         players_data = json.load(f)
 
-    session = get_session()
-    print("[*] Iniciando carga completa do Sofascore (linha + goleiros + métricas físicas)...")
+    if not all_leagues:
+        players_data = [
+            p for p in players_data
+            if not p.get("league") or p.get("league") in selected_leagues
+        ]
+
+    owns_session = db_session is None
+    session = db_session or get_session()
+    scope_desc = "todas as ligas" if all_leagues else ", ".join(codes)
+    print(f"[*] Iniciando carga incremental do Sofascore ({scope_desc})...")
 
     seen_players, seen_stats = set(), set()
     unknown_metrics = collections.Counter()
@@ -61,10 +81,15 @@ def build_sofascore_db():
         seen_players.add(p_id)
 
         chars = p.get('characteristics') or {}
+        nat = normalize_nationality(p.get('nationality'))
+        if (not nat or nat not in _PT_NAMES) and p.get('nationality_code'):
+            code_nat = normalize_nationality(p.get('nationality_code'))
+            if code_nat in _PT_NAMES or not nat:
+                nat = code_nat
         fields = dict(
             name=p.get('name'), position=p.get('position'),
             current_team=p.get('team'), current_league=p.get('league'),
-            nationality=p.get('nationality'),
+            nationality=nat,
             footed=p.get('footed') or p.get('preferredFoot'),
             height=p.get('height'),
             weight=p.get('weight'),
@@ -104,7 +129,7 @@ def build_sofascore_db():
             metrics = s.get('statistics') or {}
             row = dict(
                 player_id=p_id, tournament_id=key[1], season_id=key[2], team_id=key[3],
-                season=s.get('year'), competition=tournament.get('name'), squad=team.get('name'),
+                season=normalize_season_label(s.get('year')), competition=tournament.get('name'), squad=team.get('name'),
             )
             for metric, value in metrics.items():
                 if metric in RAW_METRICS:
@@ -115,7 +140,8 @@ def build_sofascore_db():
             n_stats += 1
 
     session.commit()
-    session.close()
+    if owns_session:
+        session.close()
 
     print("[+] Integração Sofascore concluída!")
     print(f"    -> {n_players} jogadores")
@@ -129,4 +155,4 @@ def build_sofascore_db():
 
 
 if __name__ == "__main__":
-    build_sofascore_db()
+    build_sofascore_db(league_codes=parse_league_arg())

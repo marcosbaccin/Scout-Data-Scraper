@@ -53,6 +53,7 @@ from core.explorer_catalog import (
     WHOSCORED_SOURCE_COLUMNS,
     StatDef,
 )
+from core.nationalities import nationality_alpha2, nationality_pt, normalize_nationality
 from core.seasons import normalize_season_label, season_year
 from core.settings import DB_PATH
 from core.sofascore_metrics import RAW_METRICS, column_name
@@ -145,6 +146,7 @@ class IdentityFilter(BaseModel):
     roles: List[str] = Field(default_factory=list)
     positions: List[str] = Field(default_factory=list)
     leagues: List[str] = Field(default_factory=list)
+    nationalities: List[str] = Field(default_factory=list)
     teams: List[str] = Field(default_factory=list)
     foot: List[str] = Field(default_factory=list)
     age_min: Optional[float] = None
@@ -258,6 +260,7 @@ class _Dataset:
     ws: pd.DataFrame
     seasons: List[Dict[str, Any]]
     competitions: List[Dict[str, Any]]
+    dir_df: pd.DataFrame
 
 
 @dataclass
@@ -268,6 +271,7 @@ class _Scope:
     roles: pd.Series
     _pct: Dict[str, pd.Series] = field(default_factory=dict)
     _role_bench: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    _bounds: Optional[Dict[str, Any]] = None
 
     def pct(self, key: str) -> pd.Series:
         """Percentil (0–100) do valor (por 90' quando elegível) dentro do papel tático."""
@@ -316,13 +320,21 @@ class ExplorerEngine:
                 base = pd.read_sql(
                     """
                     SELECT mapping_id, sofascore_id, name, full_name, scout_role, scout_category,
-                           position AS position_raw, current_team, current_league, birth_date, footed,
-                           height, weight, market_value_eur, market_value_raw, transfermarkt_url,
-                           whoscored_url, fbref_db_id, transfermarkt_id, whoscored_id,
+                           position AS position_raw, current_team, current_league, nationality,
+                           birth_date, footed, height, weight, market_value_eur, market_value_raw,
+                           transfermarkt_url, whoscored_url, fbref_db_id, transfermarkt_id, whoscored_id,
                            player_strengths, player_weaknesses, player_style_of_play,
                            team_strengths, team_weaknesses, team_style
                     FROM v_player_profiles
                     WHERE sofascore_id IS NOT NULL
+                    """,
+                    conn,
+                )
+                sec_nat = pd.read_sql(
+                    """
+                    SELECT id AS transfermarkt_id, secondary_nationality
+                    FROM transfermarkt_players
+                    WHERE secondary_nationality IS NOT NULL
                     """,
                     conn,
                 )
@@ -369,7 +381,28 @@ class ExplorerEngine:
             birth = pd.to_datetime(base["birth_date"], errors="coerce")
             today = pd.Timestamp.today().normalize()
             base["age"] = np.floor((today - birth).dt.days / 365.25)
+            base["nationality"] = base["nationality"].map(normalize_nationality)
+            base["nationality_label"] = base["nationality"].map(nationality_pt)
+            base["nationality_code"] = base["nationality"].map(nationality_alpha2)
+            sec_map = {
+                int(r.transfermarkt_id): normalize_nationality(r.secondary_nationality)
+                for r in sec_nat.itertuples(index=False)
+                if pd.notna(r.transfermarkt_id) and r.secondary_nationality
+            }
+            base["secondary_nationality"] = [
+                sec_map.get(int(t)) if pd.notna(t) else None for t in base["transfermarkt_id"]
+            ]
+            base["secondary_nationality_label"] = pd.Series(
+                base["secondary_nationality"], index=base.index
+            ).map(nationality_pt)
+            base["sort_name"] = base["name"].fillna("").map(_fold)
             base["name_norm"] = (base["name"].fillna("") + " " + base["full_name"].fillna("")).map(_fold)
+            base["dir_search_norm"] = (
+                base["name"].fillna("") + " " + base["full_name"].fillna("") + " "
+                + base["current_team"].fillna("") + " " + base["current_league"].fillna("") + " "
+                + base["scout_role"].fillna("") + " "
+                + base["nationality"].fillna("") + " " + base["nationality_label"].fillna("")
+            ).map(_fold)
 
             pos_map = positions.groupby("player_id")["position"].apply(list).to_dict()
             base["positions"] = [pos_map.get(i, []) for i in base.index]
@@ -380,6 +413,9 @@ class ExplorerEngine:
 
             # ---- SofaScore (primária)
             sofa["season"] = sofa["season"].map(normalize_season_label)
+            for col in SOFA_RAW_COLUMNS:
+                if col in sofa.columns and not pd.api.types.is_numeric_dtype(sofa[col]):
+                    sofa[col] = pd.to_numeric(sofa[col], errors="coerce")
 
             # ---- FBref -> sofascore_id
             fb_to_sofa = {int(f): int(s) for f, s in zip(base["fbref_db_id"], base["sofascore_id"]) if pd.notna(f)}
@@ -388,6 +424,9 @@ class ExplorerEngine:
             fbref["sofascore_id"] = fbref["sofascore_id"].astype(int)
             fbref["season"] = fbref["season"].map(normalize_season_label)
             fbref = fbref.rename(columns={v: k for k, v in FBREF_SOURCE_COLUMNS.items()}).drop(columns=["player_id"])
+            for col in FBREF_SOURCE_COLUMNS:
+                if col in fbref.columns and not pd.api.types.is_numeric_dtype(fbref[col]):
+                    fbref[col] = pd.to_numeric(fbref[col], errors="coerce")
 
             # ---- WhoScored -> sofascore_id
             ws_to_sofa = {int(w): int(s) for w, s in zip(base["whoscored_id"], base["sofascore_id"]) if pd.notna(w)}
@@ -396,6 +435,9 @@ class ExplorerEngine:
             ws["sofascore_id"] = ws["sofascore_id"].astype(int)
             ws["season"] = ws["season"].map(normalize_season_label)
             ws = ws.rename(columns={v: k for k, v in WHOSCORED_SOURCE_COLUMNS.items()}).drop(columns=["player_id"])
+            for col in ("_ws_minutes", *WHOSCORED_SOURCE_COLUMNS.keys()):
+                if col in ws.columns and not pd.api.types.is_numeric_dtype(ws[col]):
+                    ws[col] = pd.to_numeric(ws[col], errors="coerce")
 
             season_tbl = (
                 sofa.groupby("season")["player_id"].nunique().rename("players").reset_index()
@@ -410,7 +452,19 @@ class ExplorerEngine:
             )
             competitions = [{"value": r.competition, "players": int(r.players)} for r in comp_tbl.itertuples()]
 
-            self._data = _Dataset(mtime, base, sofa, fbref, ws, seasons, competitions)
+            dir_cols = [
+                "mapping_id", "sofascore_id", "name", "scout_role", "scout_category",
+                "current_team", "current_league", "nationality", "nationality_label",
+                "nationality_code", "market_value_eur", "market_value_raw", "dir_search_norm",
+            ]
+            dir_df = base.sort_values(
+                by=["market_value_eur", "sort_name"],
+                ascending=[False, True],
+                na_position="last",
+                kind="mergesort",
+            )[dir_cols]
+
+            self._data = _Dataset(mtime, base, sofa, fbref, ws, seasons, competitions, dir_df)
             self._scopes.clear()
             return self._data
 
@@ -446,7 +500,8 @@ class ExplorerEngine:
         per_season["minutes_played"] = per_season["minutes_played"].fillna(0)
         if scope.season_mode == "latest":
             per_season = per_season[per_season["minutes_played"] >= scope.min_minutes].copy()
-            per_season["_year"] = per_season["season"].map(season_year)
+            uniq_sy = {s: season_year(s) for s in per_season["season"].dropna().unique()}
+            per_season["_year"] = per_season["season"].map(uniq_sy)
             per_season = (
                 per_season.sort_values(["player_id", "_year", "minutes_played"], ascending=[True, False, False])
                 .drop_duplicates("player_id")
@@ -459,20 +514,60 @@ class ExplorerEngine:
         agg = grp[sum_cols].sum(min_count=1)
         agg["top_speed"] = grp["top_speed"].max()
 
-        # metadados do recorte (exibição)
-        comp_min = (
-            rows.groupby(["player_id", "competition"], as_index=False)["minutes_played"].sum()
-            .sort_values(["player_id", "minutes_played"], ascending=[True, False])
+        # metadados do recorte (passagem única em Python — ~100x mais rápida que groupby().apply() p/ 6.500 atletas)
+        seasons_by_p: Dict[int, set] = {}
+        comps_min_by_p: Dict[int, Dict[str, float]] = {}
+        squads_by_p: Dict[int, List[str]] = {}
+        for pid, seas, comp, sq, mins in zip(
+            rows["player_id"].tolist(),
+            rows["season"].tolist(),
+            rows["competition"].tolist(),
+            rows["squad"].tolist(),
+            rows["minutes_played"].fillna(0).tolist(),
+        ):
+            if isinstance(seas, str):
+                s_set = seasons_by_p.get(pid)
+                if s_set is None:
+                    seasons_by_p[pid] = {seas}
+                else:
+                    s_set.add(seas)
+            if isinstance(comp, str) and comp:
+                c_map = comps_min_by_p.get(pid)
+                if c_map is None:
+                    comps_min_by_p[pid] = {comp: float(mins)}
+                else:
+                    c_map[comp] = c_map.get(comp, 0.0) + float(mins)
+            if isinstance(sq, str) and sq:
+                sq_lst = squads_by_p.get(pid)
+                if sq_lst is None:
+                    squads_by_p[pid] = [sq]
+                elif sq not in sq_lst:
+                    sq_lst.append(sq)
+
+        sy_cache: Dict[str, int] = {}
+        def _sy(s: str) -> int:
+            v = sy_cache.get(s)
+            if v is None:
+                v = season_year(s)
+                sy_cache[s] = v
+            return v
+
+        agg_pids = agg.index.tolist()
+        meta = pd.DataFrame(
+            {
+                "scope_seasons": [
+                    ", ".join(sorted(seasons_by_p.get(pid, ()), key=_sy, reverse=True))
+                    for pid in agg_pids
+                ],
+                "scope_competitions": [
+                    [k for k, _ in sorted(comps_min_by_p.get(pid, {}).items(), key=lambda kv: (-kv[1], kv[0]))[:4]]
+                    for pid in agg_pids
+                ],
+                "scope_n_competitions": [len(comps_min_by_p.get(pid, ())) for pid in agg_pids],
+                "scope_squads": [", ".join(squads_by_p.get(pid, ())) for pid in agg_pids],
+            },
+            index=agg.index,
         )
-        top_comps = comp_min.groupby("player_id")["competition"].apply(lambda s: list(s.head(4)))
-        meta = pd.DataFrame({
-            "scope_seasons": grp["season"].apply(
-                lambda s: ", ".join(sorted({x for x in s if isinstance(x, str)}, key=season_year, reverse=True))
-            ),
-            "scope_competitions": top_comps,
-            "scope_n_competitions": grp["competition"].nunique(),
-            "scope_squads": grp["squad"].apply(lambda s: ", ".join(pd.unique(s.dropna()))),
-        })
 
         # exclusivas FBref / WhoScored, restritas às mesmas temporadas escolhidas por jogador
         sel_sofa = sel.rename(columns={"player_id": "sofascore_id"})
@@ -487,11 +582,18 @@ class ExplorerEngine:
             w = ws["_ws_minutes"].where(ws["_ws_minutes"] > 0).fillna(1.0)
             agg = agg.join(_group_aggregate(ws, "sofascore_id", ws_defs, w), how="left")
 
-        for sd in STATS:
-            if sd.derive is None and sd.base_column not in agg.columns:
-                agg[sd.base_column] = np.nan
-        for name, fn in AUX_COLUMNS.items():
-            agg[name] = fn(agg)
+        missing_cols = {
+            sd.base_column: np.nan
+            for sd in STATS
+            if sd.derive is None and sd.base_column not in agg.columns
+        }
+        if missing_cols:
+            agg = pd.concat([agg, pd.DataFrame(missing_cols, index=agg.index, dtype=float)], axis=1)
+        non_float = [c for c in agg.columns if not pd.api.types.is_float_dtype(agg[c])]
+        if non_float:
+            agg[non_float] = agg[non_float].apply(pd.to_numeric, errors="coerce").astype(float)
+        aux_cols = {name: fn(agg) for name, fn in AUX_COLUMNS.items()}
+        agg = pd.concat([agg, pd.DataFrame(aux_cols, index=agg.index)], axis=1)
 
         agg = agg[agg["minutes_played"].fillna(0) >= scope.min_minutes]
         meta = meta.reindex(agg.index)
@@ -520,6 +622,19 @@ class ExplorerEngine:
                     "max": float(math.ceil(s.max())) if len(s) else None}
 
         leagues = sorted(base["current_league"].dropna().unique())
+        nat_counts = base["nationality"].dropna().value_counts()
+        nationalities = sorted(
+            [
+                {
+                    "value": str(nat),
+                    "label": nationality_pt(nat) or str(nat),
+                    "code": nationality_alpha2(nat),
+                    "players": int(cnt),
+                }
+                for nat, cnt in nat_counts.items()
+            ],
+            key=lambda x: (-x["players"], _fold(x["label"])),
+        )
         team_league = (
             base.dropna(subset=["current_team"]).groupby("current_team")["current_league"]
             .agg(lambda s: s.dropna().mode().iloc[0] if s.dropna().size else None)
@@ -544,6 +659,7 @@ class ExplorerEngine:
             "feet": [{"value": k, "label": v} for k, v in FOOT_LABELS.items()],
             "sources": SOURCE_FLAGS,
             "leagues": [{"value": l, "label": l} for l in leagues],
+            "nationalities": nationalities,
             "teams": teams,
             "characteristics": [{"value": c, "label": CHARACTERISTIC_LABELS.get(c, c)} for c in char_names],
             "seasons": data.seasons,
@@ -560,6 +676,8 @@ class ExplorerEngine:
     # ------------------------------------------------------------------ limites dos sliders
     def bounds(self, scope: ScopeSpec) -> Dict[str, Any]:
         sc = self.scope_result(scope)
+        if sc._bounds is not None:
+            return sc._bounds
         out: Dict[str, Any] = {}
 
         def _calc(s: pd.Series, sd: StatDef, integer: bool, clip_outliers: bool = False) -> Dict[str, Any]:
@@ -591,7 +709,8 @@ class ExplorerEngine:
             if sd.per90:
                 entry["p90"] = _calc(sc.p90[sd.key], sd, integer=False, clip_outliers=True)
             out[sd.key] = entry
-        return {"players_in_scope": int(len(sc.tot)), "stats": out}
+        sc._bounds = {"players_in_scope": int(len(sc.tot)), "stats": out}
+        return sc._bounds
 
     # ------------------------------------------------------------------ busca
     def _identity_mask(self, df: pd.DataFrame, f: IdentityFilter) -> pd.Series:
@@ -606,6 +725,10 @@ class ExplorerEngine:
             mask &= df["positions"].map(lambda lst: bool(wanted.intersection(lst)))
         if f.leagues:
             mask &= df["current_league"].isin(f.leagues)
+        if f.nationalities:
+            wanted_nats = {normalize_nationality(n) for n in f.nationalities if normalize_nationality(n)}
+            if wanted_nats:
+                mask &= df["nationality"].isin(wanted_nats)
         if f.teams:
             mask &= df["current_team"].isin(f.teams)
         if f.foot:
@@ -674,7 +797,7 @@ class ExplorerEngine:
         else:
             mode = q.sort_mode or next((s.mode for s in q.stats if s.key == sort_by), "total")
             key = self._stat_series(sc, sort_by, mode).reindex(df.index)
-        order = pd.DataFrame({"k": key, "n": df["name"].map(_fold)}, index=df.index)
+        order = pd.DataFrame({"k": key, "n": df["sort_name"]}, index=df.index)
         order = order.sort_values(["k", "n"], ascending=[ascending, True], na_position="last", kind="mergesort")
         return df.loc[order.index]
 
@@ -691,6 +814,11 @@ class ExplorerEngine:
             "position_raw": _clean(row.get("position_raw")),
             "current_team": _clean(row.get("current_team")),
             "current_league": _clean(row.get("current_league")),
+            "nationality": _clean(row.get("nationality")),
+            "nationality_label": _clean(row.get("nationality_label")),
+            "nationality_code": _clean(row.get("nationality_code")),
+            "secondary_nationality": _clean(row.get("secondary_nationality")),
+            "secondary_nationality_label": _clean(row.get("secondary_nationality_label")),
             "age": int(age) if pd.notna(age) else None,
             "birth_date": _clean(row.get("birth_date")),
             "footed": _clean(row.get("footed")),
@@ -814,8 +942,8 @@ class ExplorerEngine:
         df, sc = self._run_filters(q)
         df = self._sorted(df, sc, q)
         cols = ["mapping_id", "name", "full_name", "scout_role", "position_raw", "current_team", "current_league",
-                "age", "birth_date", "footed", "height", "weight", "market_value_eur", "market_value_raw",
-                "scope_seasons", "scope_squads"]
+                "nationality", "nationality_label", "age", "birth_date", "footed", "height", "weight",
+                "market_value_eur", "market_value_raw", "scope_seasons", "scope_squads"]
         out = df[cols].copy()
         out["positions"] = df["positions"].map(lambda p: ",".join(p))
         tot = sc.tot.reindex(df.index)
@@ -838,6 +966,7 @@ class ExplorerEngine:
         competition: Optional[str] = None,
         min_minutes: int = 450,
         limit: int = 20,
+        nationality: Optional[str] = None,
     ) -> Dict[str, Any]:
         canon_key = LEGACY_METRIC_ALIASES.get(metric, metric)
         sd = STAT_INDEX.get(canon_key)
@@ -857,6 +986,9 @@ class ExplorerEngine:
 
         if league:
             df = df[df["current_league"] == league]
+        canon_nat = normalize_nationality(nationality) if (nationality and str(nationality).strip()) else None
+        if canon_nat:
+            df = df[df["nationality"] == canon_nat]
 
         if mode == "p90" and sd.per90:
             eff_mode = "p90"
@@ -886,6 +1018,7 @@ class ExplorerEngine:
                 "scout_role": role,
                 "season": season,
                 "league": league,
+                "nationality": canon_nat,
                 "min_minutes": min_minutes,
                 "eligible_players": 0,
                 "total": 0,
@@ -974,6 +1107,9 @@ class ExplorerEngine:
                 "scout_category": str(r["scout_category"]),
                 "current_team": str(r["current_team"] or "Sem clube"),
                 "current_league": str(r["current_league"] or "N/A"),
+                "nationality": _clean(r.get("nationality")),
+                "nationality_label": _clean(r.get("nationality_label")),
+                "nationality_code": _clean(r.get("nationality_code")),
                 "age": int(age_v) if pd.notna(age_v) else None,
                 "season_used": _clean(r.get("scope_seasons")),
                 "minutes_played": int(round(float(mins_v))) if mins_v is not None and pd.notna(mins_v) else 0,
@@ -993,6 +1129,7 @@ class ExplorerEngine:
             "scout_role": role,
             "season": season,
             "league": league,
+            "nationality": canon_nat,
             "min_minutes": min_minutes,
             "eligible_players": eligible_count,
             "total": len(results),
@@ -1001,28 +1138,67 @@ class ExplorerEngine:
             "benchmarks_by_role": benchmarks_role,
         }
 
-    # ------------------------------------------------------------------ diretório leve de atletas (874 jogadores)
-    def players_directory(self) -> List[Dict[str, Any]]:
+    # ------------------------------------------------------------------ diretório leve de atletas (escalável p/ ~6.500+)
+    def query_players_directory(
+        self,
+        q: Optional[str] = None,
+        limit: Optional[int] = None,
+        role: Optional[str] = None,
+        league: Optional[str] = None,
+        nationality: Optional[str] = None,
+        include_ids: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
         data = self._load()
-        df = data.base.sort_values(
-            by=["market_value_eur", "name"],
-            ascending=[False, True],
-            na_position="last",
-            kind="mergesort",
-        )
+        df = data.dir_df
+
+        if role and role.strip():
+            df = df[df["scout_role"] == role.strip().upper()]
+        if league and league.strip():
+            df = df[df["current_league"] == league.strip()]
+        if nationality and nationality.strip():
+            canon_nat = normalize_nationality(nationality)
+            if canon_nat:
+                df = df[df["nationality"] == canon_nat]
+        if q and q.strip():
+            tokens = _fold(q).split()
+            if tokens:
+                mask = [all(t in s for t in tokens) for s in df["dir_search_norm"]]
+                df = df[mask]
+
+        total = int(len(df))
+        if limit is not None and limit > 0:
+            sub = df.iloc[:limit]
+            if include_ids:
+                wanted_ids = {int(x) for x in include_ids if x is not None}
+                if wanted_ids:
+                    missing = data.dir_df[
+                        (data.dir_df["mapping_id"].isin(wanted_ids) | data.dir_df["sofascore_id"].isin(wanted_ids))
+                        & ~data.dir_df.index.isin(sub.index)
+                    ]
+                    if not missing.empty:
+                        sub = pd.concat([sub, missing])
+        else:
+            sub = df
+
         items: List[Dict[str, Any]] = []
-        for sid, r in df.iterrows():
+        for r in sub.itertuples(index=False):
             items.append({
-                "mapping_id": int(r["mapping_id"]),
-                "sofascore_id": int(sid),
-                "name": str(r["name"]),
-                "scout_role": str(r["scout_role"]),
-                "scout_category": str(r["scout_category"]),
-                "current_team": str(r["current_team"] or "Sem clube"),
-                "current_league": str(r["current_league"] or ""),
-                "market_value_raw": str(r["market_value_raw"]) if pd.notna(r["market_value_raw"]) else None,
+                "mapping_id": int(r.mapping_id),
+                "sofascore_id": int(r.sofascore_id),
+                "name": str(r.name),
+                "scout_role": str(r.scout_role),
+                "scout_category": str(r.scout_category),
+                "current_team": str(r.current_team) if pd.notna(r.current_team) and r.current_team else "Sem clube",
+                "current_league": str(r.current_league) if pd.notna(r.current_league) and r.current_league else "",
+                "nationality": _clean(r.nationality),
+                "nationality_label": _clean(r.nationality_label),
+                "nationality_code": _clean(r.nationality_code),
+                "market_value_raw": str(r.market_value_raw) if pd.notna(r.market_value_raw) and r.market_value_raw else None,
             })
-        return items
+        return {"total": total, "returned": len(items), "players": items}
+
+    def players_directory(self) -> List[Dict[str, Any]]:
+        return self.query_players_directory()["players"]
 
     # ------------------------------------------------------------------ resolução de atleta & recorte p/ Raio-X & Radar
     def _resolve_player_id(self, player_identifier: str) -> Optional[int]:
@@ -1245,6 +1421,11 @@ class ExplorerEngine:
                 "positions_labels": [f"{p} · {POSITION_LABELS.get(p, p)}" for p in pos_list],
                 "current_team": str(row["current_team"]) if pd.notna(row["current_team"]) else "Sem clube",
                 "current_league": str(row["current_league"]) if pd.notna(row["current_league"]) else "N/A",
+                "nationality": _clean(row.get("nationality")),
+                "nationality_label": _clean(row.get("nationality_label")),
+                "nationality_code": _clean(row.get("nationality_code")),
+                "secondary_nationality": _clean(row.get("secondary_nationality")),
+                "secondary_nationality_label": _clean(row.get("secondary_nationality_label")),
                 "age": int(row["age"]) if pd.notna(row["age"]) else None,
                 "birth_date": str(row["birth_date"]) if pd.notna(row["birth_date"]) else None,
                 "footed": _clean(row.get("footed")),
@@ -1292,6 +1473,7 @@ class ExplorerEngine:
         top_n: int = 5,
         min_minutes: int = 450,
         metrics: Optional[List[str]] = None,
+        nationality: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         data = self._load()
         sid = self._resolve_player_id(player_identifier)
@@ -1330,6 +1512,11 @@ class ExplorerEngine:
         sims = (1.0 - (distances / max_dist)) * 100.0
 
         sim_series = pd.Series(sims, index=peer_ids).drop(index=sid, errors="ignore")
+        if nationality and str(nationality).strip():
+            canon_nat = normalize_nationality(nationality)
+            if canon_nat:
+                nat_match = data.base.loc[sim_series.index, "nationality"] == canon_nat
+                sim_series = sim_series[nat_match]
         top_ids = sim_series.sort_values(ascending=False).head(top_n).index
 
         results: List[Dict[str, Any]] = []
@@ -1344,6 +1531,9 @@ class ExplorerEngine:
                 "scout_role": str(r["scout_role"]),
                 "current_team": str(r["current_team"] or "Sem clube"),
                 "current_league": str(r["current_league"] or "N/A"),
+                "nationality": _clean(r.get("nationality")),
+                "nationality_label": _clean(r.get("nationality_label")),
+                "nationality_code": _clean(r.get("nationality_code")),
                 "similarity_pct": round(float(sim_series.loc[pid]), 1),
                 "market_value_raw": str(r["market_value_raw"]) if pd.notna(r["market_value_raw"]) else "N/A",
                 "minutes_played": int(round(float(mins_v))) if mins_v is not None and pd.notna(mins_v) else 0,

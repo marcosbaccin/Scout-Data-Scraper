@@ -8,9 +8,9 @@ Rotas do Explorador de Jogadores (busca configurável por qualquer estatística 
 - POST /explorer/export  : download CSV com todos os resultados.
 """
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
 from explorer_engine import (
@@ -40,10 +40,16 @@ def explorer_schema() -> Dict[str, Any]:
 
 
 @router.get("/players")
-def explorer_players() -> Dict[str, Any]:
-    """Diretório leve de todos os atletas monitorados para seleção rápida e comparação no Raio-X & Radar."""
-    items = _guard(get_engine().players_directory)
-    return {"total": len(items), "players": items}
+def explorer_players(
+    q: Optional[str] = Query(None, description="Busca textual por nome, clube, liga, função ou nacionalidade"),
+    limit: Optional[int] = Query(None, ge=1, le=500, description="Limite opcional de itens retornados"),
+    role: Optional[str] = Query(None, description="Filtrar por função tática"),
+    league: Optional[str] = Query(None, description="Filtrar por liga atual"),
+    nationality: Optional[str] = Query(None, description="Filtrar por nacionalidade"),
+    include_ids: Optional[List[int]] = Query(None, description="IDs que devem permanecer na lista mesmo com limit"),
+) -> Dict[str, Any]:
+    """Diretório leve de atletas monitorados com busca/paginação opcional para seleção rápida no Raio-X & Radar."""
+    return _guard(get_engine().query_players_directory, q, limit, role, league, nationality, include_ids)
 
 
 @router.post("/bounds")

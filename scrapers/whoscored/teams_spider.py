@@ -23,59 +23,18 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from seleniumbase import Driver
 
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from core.leagues import whoscored_leagues
+from core.scrape_options import ScrapeOptions, load_json, parse_scrape_options
+
 BASE_URL = "https://br.whoscored.com"
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(CURRENT_DIR, "data")
 CSV_OUTPUT = os.path.join(CURRENT_DIR, "teams_to_scrape.csv")
 JSON_OUTPUT = os.path.join(DATA_DIR, "teams_to_scrape.json")
 
-# Ligas configuradas pelo usuário
-LEAGUES = {
-    "ING": {
-        "name": "Inglaterra - Premier League",
-        "url": "https://br.whoscored.com/regions/252/tournaments/2/inglaterra-premier-league",
-    },
-    "BRA": {
-        "name": "Brasil - Brasileirão",
-        "url": "https://br.whoscored.com/regions/31/tournaments/95/brasil-brasileir%C3%A3o",
-    },
-    "ESP": {
-        "name": "Espanha - LaLiga",
-        "url": "https://br.whoscored.com/regions/206/tournaments/4/espanha-laliga",
-    },
-    "FRA": {
-        "name": "França - Ligue 1",
-        "url": "https://br.whoscored.com/regions/74/tournaments/22/fran%C3%A7a-ligue-1",
-    },
-    "EUA": {
-        "name": "EUA - Major League Soccer",
-        "url": "https://br.whoscored.com/regions/233/tournaments/85/eua-major-league-soccer",
-    },
-    "ITA": {
-        "name": "Itália - Serie A",
-        "url": "https://br.whoscored.com/regions/108/tournaments/5/it%C3%A1lia-serie-a",
-    },
-    "HOL": {
-        "name": "Países Baixos - Eredivisie",
-        "url": "https://br.whoscored.com/regions/155/tournaments/13/pa%C3%ADses-baixos-eredivisie",
-    },
-    "ALE": {
-        "name": "Alemanha - Bundesliga",
-        "url": "https://br.whoscored.com/regions/81/tournaments/3/alemanha-bundesliga",
-    },
-    "POR": {
-        "name": "Portugal - Liga Portugal",
-        "url": "https://br.whoscored.com/regions/177/tournaments/21/portugal-liga-portugal",
-    },
-    "MEX": {
-        "name": "México - Liga MX",
-        "url": "https://br.whoscored.com/regions/142/tournaments/103/m%C3%A9xico-liga-mx",
-    },
-    "ARA": {
-        "name": "Arábia Saudita - Pro League",
-        "url": "https://br.whoscored.com/regions/194/tournaments/282/ar%C3%A1bia-saudita-pro-league",
-    },
-}
+# Catálogo completo (fonte única: core/leagues.py). A seleção efetiva vem de --league.
+LEAGUES = whoscored_leagues()
 
 
 def _clean_int(val):
@@ -165,30 +124,40 @@ def extract_teams_from_league(driver, code, league_info):
     return teams
 
 
-def scrape_all_teams():
+def scrape_all_teams(options: ScrapeOptions = None):
+    options = options or parse_scrape_options()
+    selected = whoscored_leagues(options.leagues)
     os.makedirs(DATA_DIR, exist_ok=True)
-    all_teams = []
+    new_teams = []
 
     print("=" * 80)
     print(" INICIANDO MAPEAMENTO DE CLUBES NO WHOSCORED")
+    print(f" {options.describe()}")
     print("=" * 80)
 
     driver = Driver(uc=True, headless=True)
     try:
-        for code, info in LEAGUES.items():
+        for code, info in selected.items():
             teams = extract_teams_from_league(driver, code, info)
-            all_teams.extend(teams)
+            new_teams.extend(teams)
             time.sleep(2)  # Pausa respeitosa entre ligas
     finally:
         print("\n[*] Fechando sessão do navegador...")
         driver.quit()
+
+    # Mescla com as ligas já mapeadas (coletar a liga Y amanhã não apaga a liga X de hoje).
+    # Se uma liga selecionada falhar (0 clubes), preserva o mapeamento anterior dela.
+    fetched_codes = {t["league_code"] for t in new_teams}
+    previous = load_json(JSON_OUTPUT, [])
+    kept = [t for t in previous if t.get("league_code") not in fetched_codes]
+    all_teams = kept + new_teams
 
     # Salva em CSV
     fieldnames = [
         "whoscored_team_id", "league_code", "league_name", "team_name", "team_url"
     ]
     with open(CSV_OUTPUT, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(all_teams)
 
@@ -198,8 +167,8 @@ def scrape_all_teams():
 
     print("\n" + "=" * 80)
     print(f"[+] MAPEAMENTO WHOSCORED FINALIZADO!")
-    print(f"    -> Total de ligas processadas: {len(LEAGUES)}")
-    print(f"    -> Total de clubes extraídos: {len(all_teams)}")
+    print(f"    -> Ligas processadas nesta execução: {len(selected)}")
+    print(f"    -> Clubes extraídos nesta execução: {len(new_teams)} (total no mapa: {len(all_teams)})")
     print(f"    -> Arquivo CSV salvo em: {CSV_OUTPUT}")
     print(f"    -> Arquivo JSON salvo em: {JSON_OUTPUT}")
     print("=" * 80)
