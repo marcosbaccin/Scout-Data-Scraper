@@ -19,4 +19,6 @@ services:
         value: "200"
       - key: WEB_CONCURRENCY
         value: "1"
+      - key: EXPLORER_SCOPE_CACHE
+        value: "3"
 

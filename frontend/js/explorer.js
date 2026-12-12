@@ -152,6 +152,24 @@
     // =========================================================================
     document.addEventListener('DOMContentLoaded', initExplorer);
 
+    async function fetchSchemaWithRetry(maxAttempts = 2) {
+        let lastErr = null;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                const res = await fetch(`${EX_API}/explorer/schema`);
+                if (res.ok) return await res.json();
+                const transient = res.status === 502 || res.status === 503 || res.status === 504;
+                lastErr = new Error(`HTTP ${res.status}`);
+                if (!transient || attempt === maxAttempts) throw lastErr;
+            } catch (err) {
+                lastErr = err;
+                if (attempt === maxAttempts) throw lastErr;
+            }
+            await new Promise(resolve => setTimeout(resolve, 1500));
+        }
+        throw lastErr || new Error('Falha desconhecida ao carregar o esquema');
+    }
+
     async function initExplorer() {
         const root = document.getElementById('ex-stats');
         if (!root) return;
@@ -159,9 +177,7 @@
         bindGlobalButtons();
 
         try {
-            const res = await fetch(`${EX_API}/explorer/schema`);
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            Ex.schema = await res.json();
+            Ex.schema = await fetchSchemaWithRetry(2);
 
             Ex.schema.stats.forEach(s => {
                 Ex.statMap[s.key] = s;
@@ -185,9 +201,11 @@
                     <div class="empty-state">
                         <div class="empty-icon">⚠️</div>
                         <h3>Falha ao inicializar o Explorador</h3>
-                        <p>Verifique se o servidor FastAPI está em execução (<code>python main.py dashboard</code>).</p>
+                        <p>Não foi possível carregar o catálogo do servidor (${esc(err.message || 'erro de conexão')}). Em ambiente gratuito na nuvem, a instância pode estar acordando.</p>
+                        <button type="button" class="btn-primary-search" id="ex-retry-init" style="width: auto; padding: 0.55rem 1.2rem; margin-top: 1rem;">🔄 Tentar novamente</button>
                     </div>
                 `;
+                document.getElementById('ex-retry-init')?.addEventListener('click', () => window.location.reload());
             }
         }
     }

@@ -7,6 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    MALLOC_ARENA_MAX=2 \
     APP_ENV=production \
     DB_PATH=/app/scout.db \
     PORT=8000 \
@@ -24,7 +25,7 @@ COPY core ./core
 COPY frontend ./frontend
 COPY analytics_engine.py explorer_engine.py ./
 
-# Banco de dados Gold consolidado (~7 MB) para execução self-contained na nuvem
+# Banco de dados Gold consolidado (~59 MB, 11 ligas) para execução self-contained na nuvem
 COPY scout.db ./scout.db
 
 # Usuário sem privilégios; /data suporta montagem de volume externo opcional

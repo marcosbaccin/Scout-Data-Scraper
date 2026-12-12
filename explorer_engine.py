@@ -21,11 +21,13 @@ Modos de filtro por estatística:
 """
 from __future__ import annotations
 
+import gc
 import io
 import json
 import math
 import os
 import sqlite3
+import sys
 import threading
 import unicodedata
 from collections import OrderedDict
@@ -60,8 +62,11 @@ from core.sofascore_metrics import RAW_METRICS, column_name
 
 Mode = Literal["total", "p90", "pct"]
 
-SOFA_RAW_COLUMNS = [column_name(k) for k in RAW_METRICS]
-MAX_SCOPE_CACHE = 12
+SOFA_RAW_COLUMNS = [
+    column_name(k) for k in RAW_METRICS if k not in ("totalRating", "countRating")
+]
+MAX_SCOPE_CACHE = max(1, int(os.getenv("EXPLORER_SCOPE_CACHE", "4")))
+SQL_LOAD_CHUNKSIZE = 10_000
 
 LEGACY_METRIC_ALIASES: Dict[str, str] = {
     "xg": "expected_goals",
@@ -277,7 +282,7 @@ class _Scope:
         """Percentil (0–100) do valor (por 90' quando elegível) dentro do papel tático."""
         if key not in self._pct:
             series = self.p90[key] if key in self.p90.columns else self.tot[key]
-            self._pct[key] = series.groupby(self.roles).rank(pct=True) * 100.0
+            self._pct[key] = (series.groupby(self.roles).rank(pct=True) * 100.0).astype(np.float32)
         return self._pct[key]
 
     def role_benchmarks(self, role: str) -> Dict[str, Any]:
@@ -307,6 +312,103 @@ class ExplorerEngine:
         self._scopes: "OrderedDict[tuple, _Scope]" = OrderedDict()
 
     # ------------------------------------------------------------------ carga
+    @classmethod
+    def _read_stats_chunked(
+        cls,
+        conn: sqlite3.Connection,
+        sql: str,
+        float_cols: List[str],
+        *,
+        id_map: Optional[Dict[int, int]] = None,
+        rename_map: Optional[Dict[str, str]] = None,
+        intern_cols: Tuple[str, ...] = (),
+        season_col: Optional[str] = "season",
+    ) -> pd.DataFrame:
+        """Lê tabelas factuais em lotes de 10k linhas já em float32/int32, evitando pico de fetchall()."""
+        chunks: List[pd.DataFrame] = []
+        season_cache: Dict[Any, Any] = {}
+        str_caches: Dict[str, Dict[Any, Any]] = {c: {} for c in intern_cols}
+
+        for chunk in pd.read_sql(sql, conn, chunksize=SQL_LOAD_CHUNKSIZE):
+            if chunk.empty:
+                continue
+            if id_map is not None:
+                mapped = chunk["player_id"].map(id_map)
+                valid = mapped.notna()
+                if not valid.any():
+                    continue
+                chunk = chunk.loc[valid].copy()
+                chunk["sofascore_id"] = mapped.loc[valid].astype(np.int32)
+                chunk.drop(columns=["player_id"], inplace=True)
+            elif "player_id" in chunk.columns:
+                chunk["player_id"] = chunk["player_id"].astype(np.int32)
+
+            if rename_map:
+                chunk.rename(columns=rename_map, inplace=True)
+
+            if season_col and season_col in chunk.columns:
+                out_s: List[Any] = []
+                for v in chunk[season_col].tolist():
+                    if v is None or (isinstance(v, float) and math.isnan(v)):
+                        out_s.append(None)
+                        continue
+                    c = season_cache.get(v)
+                    if c is None:
+                        s = normalize_season_label(v)
+                        c = sys.intern(s) if isinstance(s, str) else s
+                        season_cache[v] = c
+                    out_s.append(c)
+                chunk[season_col] = out_s
+
+            for scol in intern_cols:
+                if scol in chunk.columns:
+                    scache = str_caches[scol]
+                    out_str: List[Any] = []
+                    for v in chunk[scol].tolist():
+                        if v is None or (isinstance(v, float) and math.isnan(v)):
+                            out_str.append(None)
+                            continue
+                        c = scache.get(v)
+                        if c is None:
+                            c = sys.intern(str(v))
+                            scache[v] = c
+                        out_str.append(c)
+                    chunk[scol] = out_str
+
+            present_floats = [c for c in float_cols if c in chunk.columns]
+            if present_floats:
+                for col in present_floats:
+                    if not pd.api.types.is_numeric_dtype(chunk[col]):
+                        chunk[col] = pd.to_numeric(chunk[col], errors="coerce")
+                float_block = chunk[present_floats].to_numpy(dtype=np.float32, na_value=np.nan)
+                meta_cols = [c for c in chunk.columns if c not in present_floats]
+                meta_part = chunk[meta_cols].reset_index(drop=True)
+                float_part = pd.DataFrame(float_block, columns=present_floats, dtype=np.float32)
+                chunk = pd.concat([meta_part, float_part], axis=1)
+
+            chunks.append(chunk)
+
+        if not chunks:
+            cols: List[str] = []
+            if id_map is not None:
+                cols.append("sofascore_id")
+            else:
+                cols.append("player_id")
+            if season_col:
+                cols.append(season_col)
+            cols.extend(intern_cols)
+            cols.extend(float_cols)
+            empty = pd.DataFrame({c: pd.Series(dtype=np.float32 if c in float_cols else object) for c in cols})
+            id_col = "sofascore_id" if id_map is not None else "player_id"
+            empty[id_col] = empty[id_col].astype(np.int32)
+            return empty
+
+        if len(chunks) == 1:
+            return chunks[0].reset_index(drop=True)
+        out = pd.concat(chunks, ignore_index=True)
+        chunks.clear()
+        return out
+
     def _load(self) -> _Dataset:
         if not os.path.exists(self.db_path):
             raise FileNotFoundError(f"Banco de dados '{self.db_path}' não encontrado.")
@@ -344,15 +446,30 @@ class ExplorerEngine:
                 chars = pd.read_sql(
                     "SELECT player_id, polarity, characteristic_name FROM v_sofascore_characteristics_named", conn
                 )
-                sofa = pd.read_sql(
-                    f"SELECT player_id, season, competition, squad, {', '.join(SOFA_RAW_COLUMNS)} FROM sofascore_stats",
+
+                base = base.drop_duplicates("sofascore_id").copy()
+                base["sofascore_id"] = base["sofascore_id"].astype(int)
+                base["mapping_id"] = base["mapping_id"].astype(int)
+                base = base.set_index("sofascore_id", drop=False)
+                base.index.name = None
+
+                # Mapas de conversão para filtrar FBref/WhoScored já durante a leitura em lotes
+                fb_to_sofa = {int(f): int(s) for f, s in zip(base["fbref_db_id"], base["sofascore_id"]) if pd.notna(f)}
+                ws_to_sofa = {int(w): int(s) for w, s in zip(base["whoscored_id"], base["sofascore_id"]) if pd.notna(w)}
+
+                sofa = self._read_stats_chunked(
                     conn,
+                    f"SELECT player_id, season, competition, squad, {', '.join(SOFA_RAW_COLUMNS)} FROM sofascore_stats",
+                    SOFA_RAW_COLUMNS,
+                    intern_cols=("competition", "squad"),
                 )
+
                 gk_cols = ["shots_on_target_against", "wins", "draws", "losses", "pens_allowed", "pens_missed_gk"]
                 common = [c for c in FBREF_SOURCE_COLUMNS.values() if c not in gk_cols]
                 outfield_sel = ", ".join(common + [f"NULL AS {c}" for c in gk_cols])
                 keeper_sel = ", ".join(common + gk_cols)
-                fbref = pd.read_sql(
+                fbref = self._read_stats_chunked(
+                    conn,
                     f"""
                     SELECT player_id, season, {outfield_sel}
                     FROM fbref_outfield_stats WHERE COALESCE(is_national_team, 0) = 0
@@ -360,23 +477,22 @@ class ExplorerEngine:
                     SELECT player_id, season, {keeper_sel}
                     FROM fbref_keeper_stats WHERE COALESCE(is_national_team, 0) = 0
                     """,
-                    conn,
+                    list(FBREF_SOURCE_COLUMNS.keys()),
+                    id_map=fb_to_sofa,
+                    rename_map={v: k for k, v in FBREF_SOURCE_COLUMNS.items()},
                 )
-                ws = pd.read_sql(
+                ws = self._read_stats_chunked(
+                    conn,
                     f"""
                     SELECT player_id, season, minutes AS _ws_minutes, {', '.join(WHOSCORED_SOURCE_COLUMNS.values())}
                     FROM whoscored_player_season_stats
                     """,
-                    conn,
+                    ["_ws_minutes", *WHOSCORED_SOURCE_COLUMNS.keys()],
+                    id_map=ws_to_sofa,
+                    rename_map={v: k for k, v in WHOSCORED_SOURCE_COLUMNS.items()},
                 )
             finally:
                 conn.close()
-
-            base = base.drop_duplicates("sofascore_id").copy()
-            base["sofascore_id"] = base["sofascore_id"].astype(int)
-            base["mapping_id"] = base["mapping_id"].astype(int)
-            base = base.set_index("sofascore_id", drop=False)
-            base.index.name = None
 
             birth = pd.to_datetime(base["birth_date"], errors="coerce")
             today = pd.Timestamp.today().normalize()
@@ -411,34 +527,6 @@ class ExplorerEngine:
             base["strength_set"] = [pos_chars.get(i, set()) for i in base.index]
             base["weakness_set"] = [neg_chars.get(i, set()) for i in base.index]
 
-            # ---- SofaScore (primária)
-            sofa["season"] = sofa["season"].map(normalize_season_label)
-            for col in SOFA_RAW_COLUMNS:
-                if col in sofa.columns and not pd.api.types.is_numeric_dtype(sofa[col]):
-                    sofa[col] = pd.to_numeric(sofa[col], errors="coerce")
-
-            # ---- FBref -> sofascore_id
-            fb_to_sofa = {int(f): int(s) for f, s in zip(base["fbref_db_id"], base["sofascore_id"]) if pd.notna(f)}
-            fbref["sofascore_id"] = fbref["player_id"].map(fb_to_sofa)
-            fbref = fbref.dropna(subset=["sofascore_id"]).copy()
-            fbref["sofascore_id"] = fbref["sofascore_id"].astype(int)
-            fbref["season"] = fbref["season"].map(normalize_season_label)
-            fbref = fbref.rename(columns={v: k for k, v in FBREF_SOURCE_COLUMNS.items()}).drop(columns=["player_id"])
-            for col in FBREF_SOURCE_COLUMNS:
-                if col in fbref.columns and not pd.api.types.is_numeric_dtype(fbref[col]):
-                    fbref[col] = pd.to_numeric(fbref[col], errors="coerce")
-
-            # ---- WhoScored -> sofascore_id
-            ws_to_sofa = {int(w): int(s) for w, s in zip(base["whoscored_id"], base["sofascore_id"]) if pd.notna(w)}
-            ws["sofascore_id"] = ws["player_id"].map(ws_to_sofa)
-            ws = ws.dropna(subset=["sofascore_id"]).copy()
-            ws["sofascore_id"] = ws["sofascore_id"].astype(int)
-            ws["season"] = ws["season"].map(normalize_season_label)
-            ws = ws.rename(columns={v: k for k, v in WHOSCORED_SOURCE_COLUMNS.items()}).drop(columns=["player_id"])
-            for col in ("_ws_minutes", *WHOSCORED_SOURCE_COLUMNS.keys()):
-                if col in ws.columns and not pd.api.types.is_numeric_dtype(ws[col]):
-                    ws[col] = pd.to_numeric(ws[col], errors="coerce")
-
             season_tbl = (
                 sofa.groupby("season")["player_id"].nunique().rename("players").reset_index()
             )
@@ -466,6 +554,7 @@ class ExplorerEngine:
 
             self._data = _Dataset(mtime, base, sofa, fbref, ws, seasons, competitions, dir_df)
             self._scopes.clear()
+            gc.collect()
             return self._data
 
     # ------------------------------------------------------------------ recorte
@@ -588,10 +677,10 @@ class ExplorerEngine:
             if sd.derive is None and sd.base_column not in agg.columns
         }
         if missing_cols:
-            agg = pd.concat([agg, pd.DataFrame(missing_cols, index=agg.index, dtype=float)], axis=1)
+            agg = pd.concat([agg, pd.DataFrame(missing_cols, index=agg.index, dtype=np.float32)], axis=1)
         non_float = [c for c in agg.columns if not pd.api.types.is_float_dtype(agg[c])]
         if non_float:
-            agg[non_float] = agg[non_float].apply(pd.to_numeric, errors="coerce").astype(float)
+            agg[non_float] = agg[non_float].apply(pd.to_numeric, errors="coerce").astype(np.float32)
         aux_cols = {name: fn(agg) for name, fn in AUX_COLUMNS.items()}
         agg = pd.concat([agg, pd.DataFrame(aux_cols, index=agg.index)], axis=1)
 
@@ -603,11 +692,11 @@ class ExplorerEngine:
             vals = sd.derive(agg) if sd.derive is not None else agg[sd.base_column]
             if sd.scale != 1.0:
                 vals = vals * sd.scale
-            totals[sd.key] = vals.astype(float)
+            totals[sd.key] = vals.astype(np.float32)
         tot = pd.DataFrame(totals, index=agg.index)
 
         mins = tot["minutes_played"].where(tot["minutes_played"] > 0)
-        p90 = pd.DataFrame({sd.key: tot[sd.key] * 90.0 / mins for sd in STATS if sd.per90}, index=tot.index)
+        p90 = pd.DataFrame({sd.key: (tot[sd.key] * 90.0 / mins).astype(np.float32) for sd in STATS if sd.per90}, index=tot.index)
         roles = data.base["scout_role"].reindex(tot.index)
         return _Scope(tot=tot, p90=p90, meta=meta, roles=roles)
 
